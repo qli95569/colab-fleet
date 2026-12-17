@@ -1,0 +1,1088 @@
+// 包 workbench 的交互式网页终端 WebSocket 端点实现（基于 github.com/coder/websocket 与一次性 nxt_ 票据校验）。
+package workbench
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/coder/websocket"
+	"github.com/go-chi/chi/v5"
+	"github.com/qli95569/colab-nexus-v2/internal/core"
+	"github.com/qli95569/colab-nexus-v2/internal/domain/auth"
+)
+
+const (
+	// terminalIdleTimeout 终端无交互空闲自动断连超时，防止反向代理下僵尸连接长期占内存。
+	terminalIdleTimeout = 30 * time.Minute
+	// terminalMaxMessageBytes 单帧命令最大允许字节数（64 KB）。
+	terminalMaxMessageBytes = 64 * 1024
+	// terminalMaxPendingCommands 单条命令执行期间允许排队等待的后续有效命令上限。
+	terminalMaxPendingCommands = 8
+	// terminalSessionVerifyTimeout 单次复核管理员会话的数据库查询超时上限。
+	terminalSessionVerifyTimeout = 5 * time.Second
+	// terminalMaxTransientSessionErrors 数据库瞬时繁忙或锁竞争时最多连续宽容的复核次数。
+	terminalMaxTransientSessionErrors = 3
+)
+
+// terminalExecHeartbeatInterval 长耗时命令执行期间向客户端下发应用层保活心跳帧的周期（单测可安全缩窄）。
+var terminalExecHeartbeatInterval = 15 * time.Second
+
+// terminalIdleSessionCheckInterval 空闲交互终端定期复核管理员会话有效性的周期（单测可独立缩窄）。
+var terminalIdleSessionCheckInterval = 30 * time.Second
+
+// terminalExecDrainTimeout 终端断开或强退时等待后台命令执行协程收尾的上限（单测可调整）。
+var terminalExecDrainTimeout = 3 * time.Second
+
+// terminalCloseTimeout 发送规范关闭帧等待对端握手的短时限，超时后立即取消上下文硬关底层连接（单测可调整）。
+var terminalCloseTimeout = 500 * time.Millisecond
+
+type wsClientFrame struct {
+	Type     string `json:"type"`
+	Command  string `json:"command"`
+	Data     string `json:"data"`
+	Language string `json:"language"`
+}
+
+type wsServerFrame struct {
+	Type       string `json:"type"`
+	NodeID     string `json:"node_id,omitempty"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	Stdout     string `json:"stdout,omitempty"`
+	Stderr     string `json:"stderr,omitempty"`
+	Message    string `json:"message,omitempty"`
+	DurationMS int64  `json:"duration_ms,omitempty"`
+	Done       bool   `json:"done,omitempty"`
+	Timestamp  string `json:"timestamp"`
+}
+
+// closeWSWithTimeout 在短超时内尝试向客户端发送规范关闭帧；
+// 若对端半开或未回关闭确认，超时后立即触发 onTimeout（取消读上下文触发底层硬关）避免阻塞停机排水预算。
+func closeWSWithTimeout(conn *websocket.Conn, code websocket.StatusCode, reason string, timeout time.Duration, onTimeout func()) {
+	if conn == nil {
+		return
+	}
+	if timeout <= 0 {
+		timeout = terminalCloseTimeout
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = conn.Close(code, reason)
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		if onTimeout != nil {
+			onTimeout()
+		}
+		// 读上下文取消会立即触发底层套接字关闭；此处仅短等握手协程收敛，绝不无限卡死。
+		grace := time.NewTimer(150 * time.Millisecond)
+		defer grace.Stop()
+		select {
+		case <-done:
+		case <-grace.C:
+		}
+	}
+}
+
+// normalizeOriginHost 规范化协议下的主机端口（剥离 http:80 与 https:443 默认端口），用于精确同源与白名单比对。
+func normalizeOriginHost(scheme, rawHost string) string {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if host == "" {
+		return ""
+	}
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		return strings.Trim(host, "[]")
+	}
+	h = strings.Trim(h, "[]")
+	if (scheme == "http" && p == "80") || (scheme == "https" && p == "443") {
+		return h
+	}
+	return net.JoinHostPort(h, p)
+}
+
+func parseExactOrigin(raw string) (scheme, normHost, rawHost string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+		return "", "", "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil || u.Opaque != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", "", "", false
+	}
+	s := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if s != "http" && s != "https" {
+		return "", "", "", false
+	}
+	// 先校验是否为合法 IPv6 字面量地址，仅对非 IPv6 主机名禁止通配符及方括号字符，避免误拦合法 IPv6 来源。
+	hostName := strings.TrimSpace(u.Hostname())
+	isIPv6 := strings.Contains(hostName, ":") && net.ParseIP(hostName) != nil
+	if isIPv6 {
+		if strings.ContainsAny(u.Host, "*?") {
+			return "", "", "", false
+		}
+	} else if strings.ContainsAny(u.Host, "*?[]") {
+		return "", "", "", false
+	}
+	nh := normalizeOriginHost(s, u.Host)
+	if nh == "" {
+		return "", "", "", false
+	}
+	return s, nh, strings.ToLower(strings.TrimSpace(u.Host)), true
+}
+
+func escapeOriginPatternLiteral(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(s)
+}
+
+func (s *Service) configuredTrustedOrigins() []string {
+	var rawList []string
+	if s != nil {
+		rawList = append(rawList, s.allowedWSOrigins...)
+	}
+	if pub := strings.TrimSpace(os.Getenv("COLAB_NEXUS_PUBLIC_BASE_URL")); pub != "" {
+		rawList = append(rawList, pub)
+	}
+	if extra := strings.TrimSpace(os.Getenv("COLAB_NEXUS_WS_ALLOWED_ORIGINS")); extra != "" {
+		for _, item := range strings.Split(extra, ",") {
+			if clean := strings.TrimSpace(item); clean != "" {
+				rawList = append(rawList, clean)
+			}
+		}
+	}
+	return rawList
+}
+
+// validateWSOrigin 严格核验终端长连接请求来源头：无来源头的非浏览器客户端放行，携带来源头时仅放行同源或明确配置的受信任白名单来源。
+func (s *Service) validateWSOrigin(req *http.Request) ([]string, bool) {
+	if req == nil {
+		return nil, false
+	}
+	rawOrigin := strings.TrimSpace(req.Header.Get("Origin"))
+	if rawOrigin == "" {
+		return nil, true
+	}
+	originScheme, originNormHost, originRawHost, ok := parseExactOrigin(rawOrigin)
+	if !ok {
+		return nil, false
+	}
+	// 1. 严格同源比对（直连加密通道禁止降级为明文来源）。
+	reqHost := strings.TrimSpace(req.Host)
+	if reqHost != "" {
+		if req.TLS == nil || originScheme == "https" {
+			if normalizeOriginHost(originScheme, reqHost) == originNormHost {
+				return []string{escapeOriginPatternLiteral(originScheme + "://" + originRawHost)}, true
+			}
+		}
+	}
+	// 2. 匹配显式配置的受信任公网基址或来源白名单（禁止通配符）。
+	for _, cand := range s.configuredTrustedOrigins() {
+		cs, cNormHost, _, valid := parseExactOrigin(cand)
+		if !valid {
+			continue
+		}
+		if cs == originScheme && cNormHost == originNormHost {
+			return []string{escapeOriginPatternLiteral(originScheme + "://" + originRawHost)}, true
+		}
+	}
+	return nil, false
+}
+
+// MountWS 将基于 coder/websocket 的交互式远程终端挂载到 /api/workbench/ws/{node_id}，
+// 同时兼容一代反代路由别名 /api/workbench/{node_id}/terminal，确保平滑切换无需改写已有反代配置。
+func MountWS(r chi.Router, svc *Service, authSvc *auth.Service) {
+	handler := func(w http.ResponseWriter, req *http.Request) {
+		// 1. 停机排水检查与来源头白名单核验均前置到消费一次性流票据之前，避免无谓销毁合法票据并提前拦截跨站连接。
+		select {
+		case <-svc.ShutdownCh():
+			writeWSError(w, http.StatusServiceUnavailable, "服务正在停机排水，请稍后重连终端")
+			return
+		default:
+		}
+		originPatterns, originAllowed := svc.validateWSOrigin(req)
+		if !originAllowed {
+			writeWSError(w, http.StatusForbidden, "终端连接来源不受信任，请从受信任面板域名发起连接")
+			return
+		}
+
+		// 2. 鉴权严格区分底层数据库瞬时故障（503，不误踢登录态）与无效票据/会话（401）。
+		sessionHash, authed, authErr := authenticateWSRequest(req.Context(), authSvc, req)
+		if authErr != nil {
+			writeWSError(w, http.StatusServiceUnavailable, "终端鉴权存储暂时不可用，请稍后重试")
+			return
+		}
+		if !authed {
+			writeWSError(w, http.StatusUnauthorized, "终端鉴权失败：请提供有效的一次性流票据或管理员会话令牌")
+			return
+		}
+
+		nodeID := strings.TrimSpace(chi.URLParam(req, "node_id"))
+		node, err := svc.GetNode(req.Context(), nodeID)
+		if err != nil {
+			if errors.Is(err, ErrNodeNotFound) {
+				writeWSError(w, http.StatusNotFound, ErrNodeNotFound.Error())
+				return
+			}
+			writeWSError(w, http.StatusInternalServerError, "查询终端目标节点失败")
+			return
+		}
+		if node.Status == "stopped" {
+			writeWSError(w, http.StatusConflict, ErrNodeStopped.Error())
+			return
+		}
+		if svc.RuntimeMode(req.Context()) == core.ModeLive && node.Mode == string(core.ModeSimulation) {
+			writeWSError(w, http.StatusConflict, ErrSimulationNode.Error())
+			return
+		}
+
+		// 3. 单会话、单节点与全局并发终端连接上限核验，超限返回 429 防止协程与远端连接槽耗尽。
+		reg, allowed, limitDetail := svc.acquireTerminalSlot(sessionHash, node.ID)
+		if !allowed {
+			w.Header().Set("Retry-After", "5")
+			writeWSError(w, http.StatusTooManyRequests, limitDetail)
+			return
+		}
+
+		conn, err := websocket.Accept(w, req, &websocket.AcceptOptions{
+			OriginPatterns: originPatterns,
+		})
+		if err != nil {
+			svc.releaseTerminalSlot(reg)
+			return
+		}
+		defer func() { _ = conn.CloseNow() }()
+		conn.SetReadLimit(terminalMaxMessageBytes)
+
+		// 终端是长连接：每条命令执行前与长命令心跳期均复核管理员会话，
+		// 仅在明确吊销/过期或持续不可恢复故障时强断，对数据库瞬时繁忙宽容重试。
+		verifySession := func(ctx context.Context) (bool, error) {
+			return authSvc.VerifySessionHash(ctx, sessionHash)
+		}
+		svc.serveAcquiredTerminal(req.Context(), conn, node, reg, verifySession)
+	}
+	r.Get("/api/workbench/ws/{node_id}", handler)
+	r.Get("/api/workbench/{node_id}/terminal", handler)
+}
+
+const (
+	// cwdFallbackSuffix 纯 cd 命令的目录包装：记录目录失效时回退家目录。
+	cwdFallbackSuffix = " 2>/dev/null || cd ~; } && "
+	// cwdGuardSuffix 普通命令的目录包装：记录目录失效时拒绝执行并提示。
+	cwdGuardSuffix = " 2>/dev/null || { echo '当前工作目录已不存在，请先 cd 到有效目录' >&2; exit 1; }; "
+)
+
+// unwrapTerminalCwd 把终端的目录包装还原为 "cd 目录 && 命令"，供演练沙箱解析。
+func unwrapTerminalCwd(cmd string) string {
+	if strings.HasPrefix(cmd, "{ cd ") {
+		if i := strings.Index(cmd, cwdFallbackSuffix); i > 0 {
+			return "cd " + cmd[len("{ cd "):i] + " && " + cmd[i+len(cwdFallbackSuffix):]
+		}
+	}
+	if strings.HasPrefix(cmd, "cd ") {
+		if i := strings.Index(cmd, cwdGuardSuffix); i > 0 {
+			return cmd[:i] + " && " + cmd[i+len(cwdGuardSuffix):]
+		}
+	}
+	return cmd
+}
+
+func authenticateWSRequest(ctx context.Context, authSvc *auth.Service, r *http.Request) (string, bool, error) {
+	if authSvc == nil {
+		return "", false, nil
+	}
+	if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+		return authSvc.ConsumeStreamTicketSessionWithError(ctx, ticket, "workbench_ws")
+	}
+	if raw := auth.ExtractBearerToken(r.Header.Get("Authorization")); raw != "" {
+		ok, err := authSvc.VerifySession(ctx, raw)
+		if err != nil {
+			return "", false, err
+		}
+		if ok {
+			return core.HashToken(raw), true, nil
+		}
+	}
+	return "", false, nil
+}
+
+// terminalSessionChecker 封装长连接周期会话复核：明确失效立即强断，瞬时数据库繁忙按上限宽容。
+type terminalSessionChecker struct {
+	verify          func(context.Context) (bool, error)
+	maxTransient    int
+	consecutiveErrs int
+}
+
+func newTerminalSessionChecker(verify func(context.Context) (bool, error)) *terminalSessionChecker {
+	if verify == nil {
+		return nil
+	}
+	return &terminalSessionChecker{
+		verify:       verify,
+		maxTransient: terminalMaxTransientSessionErrors,
+	}
+}
+
+func (c *terminalSessionChecker) check(ctx context.Context) bool {
+	if c == nil || c.verify == nil {
+		return true
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+	ok, err := c.verify(checkCtx)
+	cancel()
+	if err == nil {
+		c.consecutiveErrs = 0
+		return ok
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	if isTransientSessionDBError(err) {
+		c.consecutiveErrs++
+		if c.consecutiveErrs <= c.maxTransient {
+			// 数据库瞬时写锁繁忙不等于会话被吊销：宽容放行本次，下次心跳或命令再复核。
+			return true
+		}
+	}
+	return false
+}
+
+// checkBeforeExec 发起新命令前的会话复核：对超时失效关闭（不放行吊销会话继续下发新命令），仅对明确锁忙短重试一次。
+func (c *terminalSessionChecker) checkBeforeExec(ctx context.Context) bool {
+	if c == nil || c.verify == nil {
+		return true
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		checkCtx, cancel := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+		ok, err := c.verify(checkCtx)
+		cancel()
+		if err == nil {
+			c.consecutiveErrs = 0
+			return ok
+		}
+		if ctx.Err() != nil || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		if !isTransientSessionDBError(err) {
+			return false
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(120 * time.Millisecond):
+		}
+	}
+	return false
+}
+
+func isTransientSessionDBError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "locked") ||
+		strings.Contains(lower, "busy") ||
+		strings.Contains(lower, "sqlite_busy") ||
+		strings.Contains(lower, "sqlite_locked") ||
+		strings.Contains(lower, "40p01") ||
+		strings.Contains(lower, "40001") ||
+		strings.Contains(lower, "deadlock") ||
+		strings.Contains(lower, "could not serialize access") ||
+		strings.Contains(lower, "too many connections") ||
+		strings.Contains(lower, "try again")
+}
+
+// isAuxiliaryWSFrame 判断帧类型是否属于不产生命令执行的辅助控制帧（如心跳回包、窗口尺寸调整等）。
+func isAuxiliaryWSFrame(frameType string) bool {
+	switch frameType {
+	case "", "exec", "input", "command", "cmd":
+		return false
+	default:
+		return true
+	}
+}
+
+// isExecutableWSFrame 判断解析后的终端输入是否属于需要入队或执行的有效命令帧。
+func isExecutableWSFrame(cmd, frameType string) bool {
+	return !isAuxiliaryWSFrame(frameType) && strings.TrimSpace(cmd) != ""
+}
+
+func serveTerminalLoop(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error)) {
+	serveTerminalSession(ctx, conn, svc, node, verifySession, nil)
+}
+
+func serveTerminalSession(ctx context.Context, conn *websocket.Conn, svc *Service, node NodeTarget, verifySession func(context.Context) (bool, error), revoked <-chan struct{}) {
+	if !svc.acquireBgTask() {
+		closeWSWithTimeout(conn, websocket.StatusGoingAway, "服务正在优雅停机", terminalCloseTimeout, nil)
+		return
+	}
+	defer svc.releaseBgTask()
+
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		loopCancel()
+		bgWG.Wait()
+	}()
+	sessionChecker := newTerminalSessionChecker(verifySession)
+
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		select {
+		case <-svc.ShutdownCh():
+			// 先在短时限内向客户端发送 1001 停机关闭帧，再取消会话上下文，杜绝并发硬断导致客户端丢失 1001 收到 1006。
+			closeWSWithTimeout(conn, websocket.StatusGoingAway, "服务正在优雅停机", terminalCloseTimeout, loopCancel)
+			loopCancel()
+		case <-loopCtx.Done():
+		}
+	}()
+
+	var writeMu sync.Mutex
+	sendFrame := func(frame wsServerFrame) error {
+		frame.Timestamp = core.UTCNowISO()
+		raw, err := json.Marshal(frame)
+		if err != nil {
+			return err
+		}
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		writeCtx, cancel := context.WithTimeout(loopCtx, 10*time.Second)
+		defer cancel()
+		return conn.Write(writeCtx, websocket.MessageText, raw)
+	}
+
+	expired := func() {
+		_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效，终端已断开，请重新登录"})
+		closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
+	}
+	cwd := "/content"
+	if strings.EqualFold(node.SourceType, "ssh") {
+		cwd = ""
+	}
+	welcome := fmt.Sprintf("已接入节点「%s」（%s · %s），支持会话级目录保持；输入 help 查看内置指令，输入 exit 断开连接。", node.Name, node.GPUType, node.ID)
+	if err := sendFrame(wsServerFrame{Type: "system", NodeID: node.ID, Message: welcome}); err != nil {
+		return
+	}
+
+	// 只有一个读取协程。执行中仍接收取消、断开和心跳，有效命令有界排队并按接收顺序返回。
+	incoming := make(chan []byte, 1)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		defer loopCancel()
+		for {
+			readCtx, cancel := context.WithTimeout(loopCtx, terminalIdleTimeout)
+			typ, data, err := conn.Read(readCtx)
+			cancel()
+			if err != nil {
+				return
+			}
+			if typ != websocket.MessageText {
+				continue
+			}
+			select {
+			case incoming <- data:
+			case <-loopCtx.Done():
+				return
+			}
+		}
+	}()
+	idleCheckInterval := terminalIdleSessionCheckInterval
+	if idleCheckInterval <= 0 {
+		idleCheckInterval = 30 * time.Second
+	}
+	idleSessionTicker := time.NewTicker(idleCheckInterval)
+	defer idleSessionTicker.Stop()
+
+	var pending [][]byte
+	for {
+		var data []byte
+		if len(pending) > 0 {
+			data, pending = pending[0], pending[1:]
+		} else {
+			select {
+			case <-revoked:
+				expired()
+				return
+			case data = <-incoming:
+			case <-idleSessionTicker.C:
+				if sessionChecker != nil && !sessionChecker.check(loopCtx) {
+					_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），终端已断开，请重新登录"})
+					closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
+					return
+				}
+				continue
+			case <-loopCtx.Done():
+				return
+			}
+		}
+		if loopCtx.Err() != nil {
+			return
+		}
+		cmd, lang, frameType := parseWSInput(data)
+		if frameType == "cancel" {
+			// 空闲态或迟到取消帧同样清空待执行队列，避免残留命令意外触发。
+			pending = nil
+			continue
+		}
+		if frameType == "invalid_json" {
+			if sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "终端控制帧格式无效，已忽略"}) != nil {
+				return
+			}
+			continue
+		}
+		if frameType == "ping" {
+			if sessionChecker != nil && !sessionChecker.check(loopCtx) {
+				_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），终端已断开，请重新登录"})
+				closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
+				return
+			}
+			if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
+				return
+			}
+			continue
+		}
+		if !isExecutableWSFrame(cmd, frameType) {
+			continue
+		}
+
+		lower := strings.ToLower(cmd)
+		switch lower {
+		case "clear", "cls":
+			if sendFrame(wsServerFrame{Type: "clear", NodeID: node.ID, Message: "屏幕已清空", Done: true}) != nil {
+				return
+			}
+			continue
+		case "help":
+			// 补发明确输出与完成回执帧，确保前端收到内置帮助后立即解除命令运行锁定态。
+			helpText := "内置快捷指令：help（帮助）、clear（清屏）、exit（安全断开）；cd 命令会自动保持当前会话工作目录。"
+			exitZero := 0
+			if sendFrame(wsServerFrame{
+				Type:     "output",
+				NodeID:   node.ID,
+				ExitCode: &exitZero,
+				Stdout:   helpText + "\n",
+				Message:  helpText,
+				Done:     true,
+			}) != nil {
+				return
+			}
+			continue
+		case "exit", "quit":
+			_ = sendFrame(wsServerFrame{Type: "system", NodeID: node.ID, Message: "正在断开交互终端会话，再见", Done: true})
+			closeWSWithTimeout(conn, websocket.StatusNormalClosure, "用户主动退出终端", terminalCloseTimeout, loopCancel)
+			return
+		}
+
+		if sessionChecker != nil && !sessionChecker.checkBeforeExec(loopCtx) {
+			_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），终端已断开，请重新登录"})
+			closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
+			return
+		}
+
+		select {
+		case <-revoked:
+			expired()
+			return
+		default:
+		}
+		// 保留用户原始命令与语言用于历史持久化；实际目录切换统一在外层壳执行，绝不侵入用户 Python 源码正文。
+		rawCmd := cmd
+		rawLang := lang
+		execLang := lang
+		execCode := cmd
+		isPureCD := isPureCDCommand(lang, cmd)
+		if isPureCD {
+			cleanCD := trimCDComment(cmd)
+			if cwd != "" {
+				// 记录的目录可能已被删除：回退到家目录再执行 cd，避免会话永久卡死在无效目录。
+				execCode = fmt.Sprintf("{ cd %s"+cwdFallbackSuffix+"%s && pwd", shellSingleQuote(cwd), cleanCD)
+			} else {
+				execCode = cleanCD + " && pwd"
+			}
+		} else if lang == "bash" && cwd != "" {
+			// 非 cd 命令仍要求在记录目录内执行（不能悄悄换目录跑 rm 等命令），目录失效时给出明确提示。
+			execCode = fmt.Sprintf("cd %s"+cwdGuardSuffix+"%s", shellSingleQuote(cwd), cmd)
+		} else if lang == "python" && cwd != "" {
+			// 通过外层命令行切换工作目录再运行脚本，避免在顶部插代码破坏前置特性导入语句。
+			execLang = "bash"
+			execCode = buildShellCwdPythonCommand(cwd, cmd)
+		}
+
+		var options struct {
+			Timeout int `json:"timeout_seconds"`
+		}
+		if strings.HasPrefix(strings.TrimSpace(string(data)), "{") {
+			_ = json.Unmarshal(data, &options)
+		}
+		if options.Timeout < 0 || options.Timeout > MaxExecTimeoutSec {
+			if sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "执行时限须为 1 至 600 秒"}) != nil {
+				return
+			}
+			continue
+		}
+		// 一条命令对应一个取消上下文；命令执行协程仅计入服务级等待组而非会话等待组，
+		// 保证会话在 3 秒收尾超时后立即释放连接登记与协程，同时服务停机排水仍完整等待在途命令收敛。
+		type result struct {
+			rec ExecutionRecord
+			err error
+		}
+		if !svc.acquireBgTask() {
+			_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "服务正在停机排水，请稍后重连终端"})
+			return
+		}
+		finished := make(chan result, 1)
+		runCtx, stop := context.WithCancel(loopCtx)
+		go func(req ExecRequest, histLang, histCode string) {
+			defer svc.releaseBgTask()
+			rec, err := svc.execCodeWithRecord(runCtx, node.ID, req, histLang, histCode)
+			finished <- result{rec, err}
+		}(ExecRequest{Language: execLang, Code: execCode, TimeoutSeconds: options.Timeout}, rawLang, rawCmd)
+		var rec ExecutionRecord
+		var execErr error
+		interval := terminalExecHeartbeatInterval
+		if interval <= 0 {
+			interval = 15 * time.Second
+		}
+		ticker := time.NewTicker(interval)
+		drainExec := func() {
+			stop()
+			ticker.Stop()
+			drainWait := terminalExecDrainTimeout
+			if drainWait <= 0 {
+				drainWait = 3 * time.Second
+			}
+			timer := time.NewTimer(drainWait)
+			defer timer.Stop()
+			select {
+			case <-finished:
+			case <-timer.C:
+			}
+		}
+		cancelled := false
+	executing:
+		for {
+			select {
+			case <-revoked:
+				stop()
+				ticker.Stop()
+				expired()
+				drainExec()
+				return
+			case <-loopCtx.Done():
+				drainExec()
+				return
+			case <-ticker.C:
+				if sessionChecker != nil && !sessionChecker.check(loopCtx) {
+					stop()
+					ticker.Stop()
+					_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），运行中命令已停止，终端已断开"})
+					closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
+					drainExec()
+					return
+				}
+				if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
+					drainExec()
+					return
+				}
+			case msg := <-incoming:
+				nextCmd, _, kind := parseWSInput(msg)
+				switch kind {
+				case "cancel":
+					// 取消当前命令时同步清空等待队列，绝不自动误执行已排队的后续危险命令。
+					cancelled = true
+					pending = nil
+					stop()
+				case "ping":
+					if sessionChecker != nil && !sessionChecker.check(loopCtx) {
+						stop()
+						ticker.Stop()
+						_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "管理员会话已失效（已登出、改密或过期），运行中命令已停止，终端已断开"})
+						closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "会话已失效", terminalCloseTimeout, loopCancel)
+						drainExec()
+						return
+					}
+					if sendFrame(wsServerFrame{Type: "pong", NodeID: node.ID}) != nil {
+						drainExec()
+						return
+					}
+				default:
+					// 过滤空帧、心跳回包、窗口尺寸调整与损坏控制帧，绝不计入 8 帧排队上限误杀长命令。
+					if !isExecutableWSFrame(nextCmd, kind) {
+						continue
+					}
+					if len(pending) >= terminalMaxPendingCommands {
+						stop()
+						ticker.Stop()
+						_ = sendFrame(wsServerFrame{Type: "error", NodeID: node.ID, Message: "等待命令过多，终端已断开"})
+						closeWSWithTimeout(conn, websocket.StatusPolicyViolation, "等待命令过多", terminalCloseTimeout, loopCancel)
+						drainExec()
+						return
+					}
+					pending = append(pending, msg)
+				}
+			case result := <-finished:
+				select {
+				case <-revoked:
+					stop()
+					ticker.Stop()
+					expired()
+					return
+				default:
+				}
+				rec, execErr = result.rec, result.err
+				wasCancelled := cancelled
+				stop()
+				ticker.Stop()
+				// 若 execErr == nil，说明远端命令已真实执行成功并落库，严禁因 stop() 使 runCtx.Err()!=nil 而吞掉真实输出与 cwd 切换。
+				if wasCancelled && execErr != nil && (errors.Is(execErr, context.Canceled) || runCtx.Err() != nil) {
+					execErr = errors.New("本次命令已取消")
+				}
+				break executing
+			}
+		}
+		if execErr != nil {
+			if sendFrame(wsServerFrame{
+				Type:    "error",
+				NodeID:  node.ID,
+				Message: execErr.Error(),
+			}) != nil {
+				return
+			}
+			continue
+		}
+		if isPureCD && rec.ExitCode == 0 {
+			lines := strings.Split(strings.TrimSuffix(rec.Stdout, "\n"), "\n")
+			if last := strings.TrimSuffix(lines[len(lines)-1], "\r"); strings.HasPrefix(last, "/") && !strings.ContainsAny(last, "\x00\r\n") && utf8.ValidString(last) {
+				cwd = last
+			}
+		}
+
+		outMsg := ""
+		if cancelled {
+			outMsg = "命令在取消前已完成执行，已清空后续排队命令"
+		}
+		if sendFrame(wsServerFrame{
+			Type:       "output",
+			NodeID:     node.ID,
+			ExitCode:   &rec.ExitCode,
+			Stdout:     rec.Stdout,
+			Stderr:     rec.Stderr,
+			Message:    outMsg,
+			DurationMS: rec.DurationMS,
+			Done:       true,
+		}) != nil {
+			return
+		}
+	}
+}
+
+// buildShellCwdPythonCommand 在外层命令行切换到目标工作目录后再把原始脚本送给解释器，绝不改写脚本正文首行。
+func buildShellCwdPythonCommand(cwd, pyCode string) string {
+	var raw [12]byte
+	marker := "__NEXUS_PY_EOF__"
+	if _, err := rand.Read(raw[:]); err == nil {
+		marker = "__NEXUS_PY_" + hex.EncodeToString(raw[:]) + "__"
+	}
+	for strings.Contains(pyCode, marker) {
+		marker += "_X"
+	}
+	body := pyCode
+	if !strings.HasSuffix(body, "\n") {
+		body += "\n"
+	}
+	return fmt.Sprintf("cd %s"+cwdGuardSuffix+"python3 - <<'%s'\n%s%s", shellSingleQuote(cwd), marker, body, marker)
+}
+
+// isPureCDCommand 精确判定输入是否为单条安全目录切换命令，排除复合元字符、未闭合引号与行尾续行反斜杠。
+func isPureCDCommand(lang, cmd string) bool {
+	if lang != "bash" {
+		return false
+	}
+	if cmd != "cd" && !strings.HasPrefix(cmd, "cd ") {
+		return false
+	}
+	if strings.ContainsAny(cmd, "\r\n;|&<>$()`") {
+		return false
+	}
+	var quote byte
+	escaped := false
+	prevUnescapedSpace := false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			prevUnescapedSpace = false
+			continue
+		}
+		if ch == '\\' && quote != '\'' {
+			escaped = true
+			prevUnescapedSpace = false
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			prevUnescapedSpace = false
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			prevUnescapedSpace = false
+			continue
+		}
+		if ch == '#' && prevUnescapedSpace {
+			// 未在引号与转义内的合法行尾注释，到此为止命令主体结束且无未闭合引号或续行反斜杠。
+			return true
+		}
+		prevUnescapedSpace = ch == ' ' || ch == '\t'
+	}
+	return quote == 0 && !escaped
+}
+
+func trimCDComment(cmd string) string {
+	var quote byte
+	escaped := false
+	prevUnescapedSpace := false
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		if escaped {
+			escaped = false
+			prevUnescapedSpace = false
+			continue
+		}
+		if ch == '\\' && quote != '\'' {
+			escaped = true
+			prevUnescapedSpace = false
+			continue
+		}
+		if quote != 0 {
+			if ch == quote {
+				quote = 0
+			}
+			prevUnescapedSpace = false
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			quote = ch
+			prevUnescapedSpace = false
+			continue
+		}
+		if ch == '#' && prevUnescapedSpace {
+			return strings.TrimSpace(cmd[:i])
+		}
+		prevUnescapedSpace = ch == ' ' || ch == '\t'
+	}
+	return cmd
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func parseWSInput(raw []byte) (cmd, lang, frameType string) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return "", "bash", ""
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var f wsClientFrame
+		if json.Unmarshal([]byte(trimmed), &f) == nil {
+			ft := strings.ToLower(strings.TrimSpace(f.Type))
+			if ft == "ping" {
+				return "", "bash", "ping"
+			}
+			c := strings.TrimSpace(f.Command)
+			if c == "" {
+				c = strings.TrimSpace(f.Data)
+			}
+			l := strings.ToLower(strings.TrimSpace(f.Language))
+			if l == "" {
+				l = "bash"
+			}
+			return c, l, ft
+		}
+		// 明显以 JSON 对象键形式开头但语法损坏的控制帧（如被截断的 resize/ping），绝不降级当作 bash 命令执行。
+		rest := strings.TrimLeft(trimmed[1:], " \t\r\n")
+		if strings.HasPrefix(rest, "\"") {
+			return "", "bash", "invalid_json"
+		}
+	}
+	return trimmed, "bash", "exec"
+}
+
+func writeWSError(w http.ResponseWriter, statusCode int, message string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"detail": message,
+	})
+}
+
+type terminalRegistration struct {
+	once    sync.Once
+	revoked chan struct{}
+}
+
+func (s *Service) acquireTerminalSlot(sessionHash, nodeID string) (*terminalRegistration, bool, string) {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	if s.termRegs == nil {
+		s.termRegs = make(map[*terminalRegistration]terminalRegMeta)
+	}
+	if s.termBySession == nil {
+		s.termBySession = make(map[string]int)
+	}
+	if s.termByNode == nil {
+		s.termByNode = make(map[string]int)
+	}
+	maxGlobal := s.maxTerminalsGlobal
+	if maxGlobal <= 0 {
+		maxGlobal = DefaultMaxTerminalsGlobal
+	}
+	maxSession := s.maxTerminalsSession
+	if maxSession <= 0 {
+		maxSession = DefaultMaxTerminalsPerSession
+	}
+	maxNode := s.maxTerminalsNode
+	if maxNode <= 0 {
+		maxNode = DefaultMaxTerminalsPerNode
+	}
+	if len(s.termRegs) >= maxGlobal {
+		return nil, false, fmt.Sprintf("交互终端全局并发连接已达上限（%d 条），请关闭闲置终端页后重试", maxGlobal)
+	}
+	if sessionHash != "" && s.termBySession[sessionHash] >= maxSession {
+		return nil, false, fmt.Sprintf("当前登录会话的交互终端并发连接已达上限（%d 条），请关闭多余终端页后重试", maxSession)
+	}
+	if nodeID != "" && s.termByNode[nodeID] >= maxNode {
+		return nil, false, fmt.Sprintf("目标节点的交互终端并发连接已达上限（%d 条），请关闭同节点多余终端后重试", maxNode)
+	}
+	reg := &terminalRegistration{revoked: make(chan struct{})}
+	s.termRegs[reg] = terminalRegMeta{sessionHash: sessionHash, nodeID: nodeID}
+	if sessionHash != "" {
+		s.termBySession[sessionHash]++
+	}
+	if nodeID != "" {
+		s.termByNode[nodeID]++
+	}
+	return reg, true, ""
+}
+
+func (s *Service) registerTerminalUnbounded(sessionHash, nodeID string) *terminalRegistration {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	if s.termRegs == nil {
+		s.termRegs = make(map[*terminalRegistration]terminalRegMeta)
+	}
+	if s.termBySession == nil {
+		s.termBySession = make(map[string]int)
+	}
+	if s.termByNode == nil {
+		s.termByNode = make(map[string]int)
+	}
+	reg := &terminalRegistration{revoked: make(chan struct{})}
+	s.termRegs[reg] = terminalRegMeta{sessionHash: sessionHash, nodeID: nodeID}
+	if sessionHash != "" {
+		s.termBySession[sessionHash]++
+	}
+	if nodeID != "" {
+		s.termByNode[nodeID]++
+	}
+	return reg
+}
+
+func (s *Service) releaseTerminalSlot(reg *terminalRegistration) {
+	if reg == nil {
+		return
+	}
+	s.termMu.Lock()
+	if meta, ok := s.termRegs[reg]; ok {
+		delete(s.termRegs, reg)
+		if meta.sessionHash != "" {
+			if cur := s.termBySession[meta.sessionHash]; cur <= 1 {
+				delete(s.termBySession, meta.sessionHash)
+			} else {
+				s.termBySession[meta.sessionHash] = cur - 1
+			}
+		}
+		if meta.nodeID != "" {
+			if cur := s.termByNode[meta.nodeID]; cur <= 1 {
+				delete(s.termByNode, meta.nodeID)
+			} else {
+				s.termByNode[meta.nodeID] = cur - 1
+			}
+		}
+	}
+	s.termMu.Unlock()
+}
+
+func (s *Service) activeTerminalCount() int {
+	s.termMu.Lock()
+	defer s.termMu.Unlock()
+	return len(s.termRegs)
+}
+
+// DisconnectSessionTerminals 断开指定会话，或除保留会话之外的所有终端。
+func (s *Service) DisconnectSessionTerminals(hash string, others bool) {
+	s.termMu.Lock()
+	var targets []*terminalRegistration
+	for reg, meta := range s.termRegs {
+		if (meta.sessionHash == hash) != others {
+			targets = append(targets, reg)
+		}
+	}
+	s.termMu.Unlock()
+	for _, reg := range targets {
+		reg.once.Do(func() { close(reg.revoked) })
+	}
+}
+
+func (svc *Service) serveRegisteredTerminal(ctx context.Context, conn *websocket.Conn, node NodeTarget, sessionHash string, verifySession func(context.Context) (bool, error)) {
+	reg := svc.registerTerminalUnbounded(sessionHash, node.ID)
+	svc.serveAcquiredTerminal(ctx, conn, node, reg, verifySession)
+}
+
+func (svc *Service) serveAcquiredTerminal(ctx context.Context, conn *websocket.Conn, node NodeTarget, reg *terminalRegistration, verifySession func(context.Context) (bool, error)) {
+	defer svc.releaseTerminalSlot(reg)
+	// 读协程依赖连接上下文。吊销只发信号，先完成错误帧和短超时关闭握手，再结束读协程。
+	check, cancel := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+	ok, err := verifySession(check)
+	cancel()
+	select {
+	case <-reg.revoked:
+		ok, err = false, nil
+	default:
+	}
+	if !ok || err != nil {
+		code, message := websocket.StatusPolicyViolation, "管理员会话已失效，请重新登录"
+		if err != nil {
+			code, message = websocket.StatusTryAgainLater, "会话校验暂时不可用，请稍后重试"
+		}
+		data, _ := json.Marshal(wsServerFrame{Type: "error", NodeID: node.ID, Message: message, Timestamp: core.UTCNowISO()})
+		writeCtx, done := context.WithTimeout(ctx, terminalSessionVerifyTimeout)
+		_ = conn.Write(writeCtx, websocket.MessageText, data)
+		done()
+		closeWSWithTimeout(conn, code, message, terminalCloseTimeout, nil)
+		return
+	}
+	serveTerminalSession(ctx, conn, svc, node, verifySession, reg.revoked)
+}

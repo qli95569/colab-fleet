@@ -1,0 +1,139 @@
+# 星穹算力台二代 · 进阶高并发双面分离编排（控制面 / 多副本推理网关 / 后台任务机 + PostgreSQL + Redis）
+x-ready-dependencies: &ready-dependencies
+  postgres:
+    condition: service_healthy
+  redis:
+    condition: service_healthy
+
+x-runtime-env: &runtime-env
+  COLAB_NEXUS_MODE: "live"
+  COLAB_NEXUS_HOST: "0.0.0.0"
+  COLAB_NEXUS_PORT: "8765"
+  COLAB_NEXUS_DATABASE_URL: "postgres://nexus@postgres:5432/colab_nexus?sslmode=disable"
+  PGPASSWORD: ${NEXUS_PG_PASSWORD:?请设置独立数据库口令}
+  COLAB_NEXUS_REDIS_URL: "redis://:${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}@redis:6379/0"
+  COLAB_NEXUS_MASTER_KEY: "${COLAB_NEXUS_MASTER_KEY:?请设置共享加密主密钥}"
+  COLAB_NEXUS_TRUSTED_PROXIES: "${COLAB_NEXUS_TRUSTED_PROXIES:-127.0.0.1,::1}"
+
+x-panel: &panel
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: colab-nexus-v2:latest
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  depends_on: *ready-dependencies
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: colab_nexus
+      POSTGRES_USER: nexus
+      POSTGRES_PASSWORD: ${NEXUS_PG_PASSWORD:?请设置独立数据库口令}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    environment:
+      REDISCLI_AUTH: "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--requirepass", "${NEXUS_REDIS_PASSWORD:?请设置独立缓存口令}"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  control:
+    <<: *panel
+    volumes:
+      - nexus_data:/app/data
+    ports:
+      - "127.0.0.1:18765:8765"
+    environment:
+      <<: *runtime-env
+      COLAB_NEXUS_ROLE: "control"
+      COLAB_NEXUS_PUBLIC_BASE_URL: "${COLAB_NEXUS_PUBLIC_BASE_URL:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_TYPE: "${COLAB_NEXUS_GOOGLE_CLIENT_TYPE:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_ID: "${COLAB_NEXUS_GOOGLE_CLIENT_ID:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_SECRET: "${COLAB_NEXUS_GOOGLE_CLIENT_SECRET:-}"
+      COLAB_NEXUS_GOOGLE_REDIRECT_URI: "${COLAB_NEXUS_GOOGLE_REDIRECT_URI:-}"
+      COLAB_NEXUS_CLI_BIN: "${COLAB_NEXUS_CLI_BIN:-}"
+      COLAB_NEXUS_CLI_PROFILE_DIR: "${COLAB_NEXUS_CLI_PROFILE_DIR:-}"
+      COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
+      # 仅信任宿主机外层反向代理进入网桥的精确来源地址，不信任整段私网或同网桥其他容器。
+      COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"
+
+  gateway:
+    <<: *panel
+    deploy:
+      mode: replicated
+      replicas: 2
+    environment:
+      <<: *runtime-env
+      COLAB_NEXUS_ROLE: "gateway"
+      COLAB_NEXUS_PUBLIC_BASE_URL: "${COLAB_NEXUS_PUBLIC_BASE_URL:-}"
+      COLAB_NEXUS_TRUST_PROXY_HEADERS: "true"
+      # 仅信任同网桥固定地址的 gateway-proxy 单地址，避免其他同网桥容器绕过代理伪造转发头或误剥企业私网地址。
+      COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}/32"
+
+  gateway-proxy:
+    # 仅信任实际外层反向代理的精确来源地址；下方 default 网桥已固定为 172.28.0.0/24（宿主机网关 172.28.0.1），
+    # 默认 NEXUS_FRONT_PROXY=172.28.0.1/32 与宿主机经 127.0.0.1:18766 转发进来的对端地址精确匹配，
+    # 且本代理使用固定网桥地址 172.28.0.250（NEXUS_GATEWAY_PROXY_IP）与 gateway 的单地址信任边界严格对齐，
+    # 既避免外层 X-Forwarded-For 被丢弃导致来源 IP 塌缩，也不信任同网桥其他容器伪造转发头。
+    # 若与本机路由冲突，请同步调整 NEXUS_BRIDGE_SUBNET、NEXUS_BRIDGE_GATEWAY、NEXUS_FRONT_PROXY 与 NEXUS_GATEWAY_PROXY_IP。
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      NEXUS_FRONT_PROXY: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      gateway:
+        condition: service_healthy
+    networks:
+      default:
+        ipv4_address: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}"
+    ports:
+      - "127.0.0.1:18766:8765"
+    volumes:
+      - ./gateway.Caddyfile:/etc/caddy/Caddyfile:ro
+
+  worker:
+    <<: *panel
+    volumes:
+      - nexus_data:/app/data
+    environment:
+      <<: *runtime-env
+      COLAB_NEXUS_ROLE: "worker"
+      COLAB_NEXUS_GOOGLE_CLIENT_TYPE: "${COLAB_NEXUS_GOOGLE_CLIENT_TYPE:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_ID: "${COLAB_NEXUS_GOOGLE_CLIENT_ID:-}"
+      COLAB_NEXUS_GOOGLE_CLIENT_SECRET: "${COLAB_NEXUS_GOOGLE_CLIENT_SECRET:-}"
+      COLAB_NEXUS_GOOGLE_REDIRECT_URI: "${COLAB_NEXUS_GOOGLE_REDIRECT_URI:-}"
+      COLAB_NEXUS_CLI_BIN: "${COLAB_NEXUS_CLI_BIN:-}"
+      COLAB_NEXUS_CLI_PROFILE_DIR: "${COLAB_NEXUS_CLI_PROFILE_DIR:-}"
+
+volumes:
+  nexus_data:
+  pg_data:
+  redis_data:
+
+networks:
+  default:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: "${NEXUS_BRIDGE_SUBNET:-172.28.0.0/24}"
+          gateway: "${NEXUS_BRIDGE_GATEWAY:-172.28.0.1}"

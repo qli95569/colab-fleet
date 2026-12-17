@@ -1,0 +1,682 @@
+// 包 recipes 的远端模型就绪度监测、单卡 nvidia-smi 实时遥测解析与节点表回写逻辑。
+package recipes
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/qli95569/colab-nexus-v2/internal/catalog"
+	"github.com/qli95569/colab-nexus-v2/internal/core"
+	"github.com/qli95569/colab-nexus-v2/internal/domain/deployments"
+	"github.com/qli95569/colab-nexus-v2/internal/infra/db"
+	"github.com/qli95569/colab-nexus-v2/internal/runtimes"
+)
+
+// LiveProbeParsed 表示从远端探针标准输出解析出的结构化状态与显卡遥测。
+type LiveProbeParsed struct {
+	StartupProgress *DeploymentStartupProgress
+	InferenceSpeed  *DeploymentInferenceSpeed
+	HTTPCode        int
+	hasHTTPStatus   bool
+	ProcessAlive    bool
+	hasProcessState bool
+	ServedModels    []string
+	Logs            []string
+	VRAMUsedGB      *float64
+	VRAMTotalGB     *float64
+	VRAMPercent     *float64
+	GPUUtilPercent  *float64
+	GPUTemperatureC *float64
+}
+
+// GetDeploymentLiveStatus 只读探测单个部署的实时启动阶段、脱敏日志与单卡 nvidia-smi 遥测并回写 pool_nodes。
+func (s *Service) GetDeploymentLiveStatus(ctx context.Context, depID string) (DeploymentLiveStatusResponse, error) {
+	dep, err := s.getDeploymentOut(ctx, depID, "", nil)
+	if err != nil {
+		return DeploymentLiveStatusResponse{}, err
+	}
+	port := resolveDeploymentPort(dep.Params, nil, derefString(dep.AccessURL), dep.TuningProtocol)
+	nowTime := s.nowUTC()
+	now := nowTime.Format("2006-01-02T15:04:05Z")
+	readyAt := strings.TrimSpace(dep.ReadyAt)
+
+	if dep.Status == "stopped" || dep.Status == "failed" {
+		return currentDeploymentStatus(dep, port, nowTime, false), nil
+	}
+
+	beginSample := func() (uint64, gpuProbeTicket, []string, error) {
+		epoch := s.nodeEpoch(dep.NodeID)
+		ticket, err := s.issueGPUProbe(ctx, dep.NodeID)
+		if err != nil {
+			return epoch, ticket, nil, err
+		}
+		active, err := s.nodeActiveDeploymentIDs(ctx, dep.NodeID, dep.Mode)
+		return epoch, ticket, active, err
+	}
+	if dep.Mode == string(core.ModeSimulation) {
+		probeEpoch, ticket, activeBefore, snapshotErr := beginSample()
+		total := 24.0
+		used := 0.0
+		_ = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(vram_total_gb, 0), COALESCE(vram_used_gb, 0) FROM pool_nodes WHERE id = ?`, dep.NodeID).Scan(&total, &used)
+		if total <= 0 {
+			total = 24.0
+		}
+		if used <= 0 {
+			if rec, rErr := s.GetRecipe(ctx, dep.RecipeID); rErr == nil && rec.EstimatedVRAMGB > 0 {
+				used = minFloat(rec.EstimatedVRAMGB, total*0.85)
+			} else {
+				used = total * 0.25
+			}
+		}
+		used = roundTo(minFloat(used, total), 2)
+		total = roundTo(total, 2)
+		pct := roundTo(minFloat(100.0, maxFloat(0.0, (used/total)*100.0)), 1)
+		util, temp := 24.0, 38.0
+		// 演练模式探活同样安全回写 pool_nodes 显存与利用率，并在首次就绪时原子持久化 ready_at（二次探活绝不覆写）。
+		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, activeBefore, ticket, &used, &total, &util, &temp) {
+			latest, err := s.getDeploymentOut(ctx, depID, "", nil)
+			if err != nil {
+				return DeploymentLiveStatusResponse{}, err
+			}
+			return currentDeploymentStatus(latest, port, s.nowUTC(), false), nil
+		}
+		if readyAt == "" {
+			if pReadyAt, pErr := s.persistReadyAtIfEmpty(ctx, dep.ID, now); pErr == nil && pReadyAt != "" {
+				readyAt = pReadyAt
+			}
+		}
+		return DeploymentLiveStatusResponse{
+			DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
+			Stage: "ready", StageLabel: "已就绪", Ready: true, ProcessAlive: true, Port: port, LatencyMS: 12,
+			RecentLogs: []string{"[离线演练] 仿真模型服务运行正常"}, Hint: "离线演练模型已就绪，可直接测试。",
+			VRAMUsedGB: &used, VRAMTotalGB: &total, VRAMPercent: &pct, GPUUtilPercent: &util, GPUTemperatureC: &temp,
+			ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, "running", nowTime),
+			CheckedAt: now,
+		}, nil
+	}
+
+	healthPath := "/v1/models"
+	if dep.TuningProtocol != string(catalog.ProtocolChat) {
+		healthPath = "/health"
+	}
+	var speedEngine string
+	if dep.TuningProtocol == string(catalog.ProtocolChat) && (dep.EngineType == string(catalog.EngineLlamaServer) || dep.EngineType == string(catalog.EngineVLLM)) {
+		speedEngine = dep.EngineType
+	}
+	expectedLog := expectedLogFileForDeployment(dep, port)
+	probeScript, err := runtimes.RenderHealthProbe(runtimes.HealthProbeParams{
+		Port:            port,
+		HealthPath:      healthPath,
+		ExpectedLogFile: expectedLog,
+		SpeedEngine:     speedEngine,
+		SpeedModel:      dep.ModelName,
+	})
+	if err != nil {
+		return DeploymentLiveStatusResponse{}, err
+	}
+	if s.executor == nil {
+		return DeploymentLiveStatusResponse{
+			DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
+			Stage: "unknown", StageLabel: "未挂载执行器", Ready: false, ProcessAlive: false, Port: port,
+			RecentLogs: []string{}, Hint: "当前控制面未配置远端隧道执行器。",
+			ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, dep.Status, nowTime),
+			CheckedAt: now,
+		}, nil
+	}
+
+	probeEpoch, ticket, activeBefore, snapshotErr := beginSample()
+	t0 := time.Now()
+	stdout, _, exitCode, execErr := s.executor.ExecNodeCommand(ctx, dep.NodeID, probeScript, 20*time.Second)
+	latMS := int(time.Since(t0).Milliseconds())
+	nowTime = s.nowUTC()
+	now = nowTime.Format(time.RFC3339)
+	if execErr != nil || exitCode != 0 {
+		return DeploymentLiveStatusResponse{
+			DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
+			Stage: "unknown", StageLabel: "探测异常", Ready: false, ProcessAlive: false, Port: port, LatencyMS: latMS,
+			RecentLogs: []string{}, Hint: "远端探针执行超时或节点离线，请稍后重试。",
+			ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, dep.Status, nowTime),
+			CheckedAt: now,
+		}, nil
+	}
+
+	parsed := ParseLiveProbeOutput(stdout)
+	// 暂时探活超时的在线模型不能重放启动期旧进度。
+	if readyAt != "" || dep.Status == "running" || dep.Status == "deployed" {
+		parsed.StartupProgress = nil
+	}
+	stage, label, ready, hint := classifyLiveStage(parsed, dep.ModelName, strings.EqualFold(dep.EngineType, "custom"))
+	nextStatus := dep.Status
+	if core.IsActiveDeploymentStatus(dep.Status) {
+		switch {
+		case ready:
+			s.resetProbeFailure(dep.ID)
+			nextStatus = "running"
+		case stage == "failed":
+			s.resetProbeFailure(dep.ID)
+			nextStatus = "failed"
+		case (dep.Status == "running" || dep.Status == "deployed") && stage != "unknown":
+			// 满载推流/长推理时端口探活可能偶发超时（HTTP 000）或繁忙（非 200）；只要远端进程仍存活，连续未响应满 3 次前绝不降级路由状态
+			// 若端口已返回 HTTP 200 但未报告目标模型身份（unidentified service），仍按安全防线切回 starting 等待身份确认
+			if parsed.ProcessAlive && parsed.HTTPCode != 200 {
+				fails := s.recordProbeFailure(dep.ID)
+				if fails < 3 {
+					nextStatus = dep.Status
+					hint = fmt.Sprintf("远端推理进程存活（可能处于高负载推流排队，HTTP %03d），保持在线状态（连续探针未就绪 %d/3 次）。", parsed.HTTPCode, fails)
+				} else {
+					nextStatus = "starting"
+					hint = fmt.Sprintf("远端进程存活但已连续 %d 次探针未就绪（HTTP %03d），已临时切回启动观测态。", fails, parsed.HTTPCode)
+				}
+			} else {
+				s.resetProbeFailure(dep.ID)
+				nextStatus = "starting"
+			}
+		}
+	}
+	// 远端调用期间，重配、停服、重置或另一个探针都可能抢先完成。
+	// 必须先完成状态跃迁与当前部署状态复核，再在代际与节点锁守卫下回写显卡显存，彻底杜绝迟到探针把已重置空卡污染为假满载。
+	var evidence string
+	if nextStatus == "failed" {
+		hint = deploymentFailureReason(parsed)
+		evidence = failurePrefix + hint
+		if parsed.HTTPCode == 200 {
+			parsed.Logs = []string{evidence}
+		}
+	}
+	hasGPU := parsed.VRAMUsedGB != nil || parsed.VRAMTotalGB != nil || parsed.GPUUtilPercent != nil || parsed.GPUTemperatureC != nil
+	transitionedToFailed := false
+	if nextStatus != dep.Status {
+		if snapshotErr != nil || ticket.seq <= 0 {
+			err = sql.ErrNoRows
+		} else {
+			// 状态跃迁与进程退出均须核验本探针票据未过期；若本次另有显卡读数，保留本票据供后续带条件回写使用。
+			floor := ticket.seq
+			if hasGPU {
+				floor--
+			}
+			readyAt, err = s.persistProbeTransition(ctx, dep, nextStatus, now, evidence, probeEpoch, ticket, floor)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) && !errors.Is(err, ErrConflict) {
+				return DeploymentLiveStatusResponse{}, err
+			}
+			if err == nil && nextStatus == "failed" {
+				transitionedToFailed = true
+			}
+		}
+	}
+	if nextStatus == dep.Status || err != nil {
+		var current string
+		if qErr := s.store.Reader().QueryRowContext(ctx, `SELECT status, COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, dep.ID).Scan(&current, &readyAt); qErr != nil {
+			return DeploymentLiveStatusResponse{}, qErr
+		}
+		if current != dep.Status || err != nil {
+			dep.Status, dep.ReadyAt = current, readyAt
+			dep.Logs = nil // 迟到的探针不能把旧日志与旧显存归给当前部署。
+			return currentDeploymentStatus(dep, port, s.nowUTC(), errors.Is(err, ErrConflict)), nil
+		}
+	}
+	expectedActiveAfter := activeBefore
+	if transitionedToFailed {
+		expectedActiveAfter = removeStringFromSlice(activeBefore, dep.ID)
+	}
+	// 进度属于部署，显存和温度属于整张卡。拒绝迟到采样时也要清空响应，
+	// 否则浏览器仍会让这次旧读数覆盖已刷新的节点快照。
+	if hasGPU {
+		if snapshotErr != nil {
+			slog.Warn("获取部署集合失败，已跳过本次显卡遥测", "deployment_id", dep.ID)
+		}
+		if snapshotErr != nil || !s.writeBackNodeGPUGuarded(ctx, dep, probeEpoch, expectedActiveAfter, ticket, parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.GPUUtilPercent, parsed.GPUTemperatureC) {
+			parsed.VRAMUsedGB, parsed.VRAMTotalGB, parsed.VRAMPercent = nil, nil, nil
+			parsed.GPUUtilPercent, parsed.GPUTemperatureC = nil, nil
+		}
+	}
+	// 只有当前端口已确认部署模型身份，才向用户报告该模型的速度。
+	var speed *DeploymentInferenceSpeed
+	if ready && parsed.ProcessAlive {
+		if speedSourceMatchesEngine(parsed.InferenceSpeed, speedEngine) {
+			speed = parsed.InferenceSpeed
+		} else if speedEngine == string(catalog.EngineLlamaServer) {
+			speed = s.latestLlamaResponseSpeed(ctx, dep.ID)
+		}
+	}
+	// 状态未跃迁（升级前已在线或已失败的历史记录）不补写 ready_at，否则首次探活会把耗时记成"升级至今"。
+	return DeploymentLiveStatusResponse{
+		DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
+		Stage: stage, StageLabel: label, Ready: ready, ProcessAlive: parsed.ProcessAlive,
+		Port: port, LatencyMS: latMS, RecentLogs: parsed.Logs, Hint: hint, InferenceSpeed: speed, StartupProgress: parsed.StartupProgress,
+		VRAMUsedGB: parsed.VRAMUsedGB, VRAMTotalGB: parsed.VRAMTotalGB, VRAMPercent: parsed.VRAMPercent,
+		GPUUtilPercent: parsed.GPUUtilPercent, GPUTemperatureC: parsed.GPUTemperatureC,
+		ReadyAt: readyAt, ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, readyAt, nextStatus, nowTime),
+		CheckedAt: now,
+	}, nil
+}
+
+// 只在应用状态跃迁时与节点部署操作互斥，远端探测全程不占用节点锁。
+// 同端口重配或跨副本状态切换可能造成同名状态 ABA 复现，必须在持锁后校验本机节点代际与主库显卡采样版本号，过期探针直接丢弃。
+func (s *Service) persistProbeTransition(ctx context.Context, dep RecipeDeploymentOut, nextStatus, now, evidence string, expectedEpoch uint64, ticket gpuProbeTicket, floor int64) (string, error) {
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return "", sql.ErrNoRows
+	}
+	ctx, release, err := s.lockNodeOperation(ctx, dep.Mode, dep.NodeID)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return "", sql.ErrNoRows
+	}
+	var readyAt string
+	err = db.RunWithRetry(ctx, 3, func() error {
+		tx, err := s.store.SQL.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if ticket.seq > 0 {
+			nextSample := floor
+			if nextSample <= 0 {
+				nextSample = ticket.seq
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE pool_nodes
+				SET gpu_sample_revision = CASE WHEN gpu_sample_revision < ? THEN ? ELSE gpu_sample_revision END
+				WHERE id = ? AND mode = ? AND status IN ('running', 'warm') AND created_at = ? AND gpu_sample_revision < ? AND gpu_revision >= ?`,
+				nextSample, nextSample, dep.NodeID, dep.Mode, ticket.created, ticket.seq, ticket.seq)
+			if err != nil {
+				return err
+			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if affected != 1 {
+				return sql.ErrNoRows
+			}
+		}
+		stamp := nextStatus == "running" || nextStatus == "failed"
+		var logsJSON string
+		err = tx.QueryRowContext(ctx, `
+UPDATE recipe_deployments
+SET status = ?, ready_at = CASE WHEN ? AND COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
+WHERE id = ? AND status = ?
+RETURNING COALESCE(ready_at, ''), CASE WHEN status = 'failed' THEN logs_json ELSE '' END`,
+			nextStatus, stamp, now, dep.ID, dep.Status).Scan(&readyAt, &logsJSON)
+		if err != nil {
+			return err
+		}
+		if nextStatus == "failed" {
+			// 状态更新已锁定该行。两种数据库统一追加诊断，旧日志损坏时保留原值。
+			var logs []string
+			if evidence != "" && json.Unmarshal([]byte(logsJSON), &logs) == nil {
+				raw, err := json.Marshal(append(logs, evidence))
+				if err != nil {
+					return err
+				}
+				if _, err = tx.ExecContext(ctx, "UPDATE recipe_deployments SET logs_json = ? WHERE id = ?", string(raw), dep.ID); err != nil {
+					return err
+				}
+			}
+			if err := deployments.DisableEndedKeysInTx(ctx, tx, dep.ID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	return readyAt, err
+}
+
+// 当旧探测失效时只返回控制面已确认的状态，避免混入旧端口的日志或计时。
+func currentDeploymentStatus(dep RecipeDeploymentOut, port int, now time.Time, busy bool) DeploymentLiveStatusResponse {
+	out := DeploymentLiveStatusResponse{
+		DeploymentID: dep.ID, NodeID: dep.NodeID, ModelName: dep.ModelName, Mode: dep.Mode,
+		Port: port, RecentLogs: []string{}, ReadyAt: dep.ReadyAt,
+		ElapsedSeconds: computeDeploymentElapsedSeconds(dep.CreatedAt, dep.ReadyAt, dep.Status, now),
+		CheckedAt:      now.Format("2006-01-02T15:04:05Z"),
+	}
+	switch {
+	case dep.Status == "stopped":
+		out.Stage, out.StageLabel, out.Hint = "stopped", "已停服", "当前部署已停止运行。"
+	case dep.Status == "failed":
+		out.Stage, out.StageLabel, out.Hint = "failed", "部署已失败", "当前部署已失败，请检查启动日志。"
+		if n := len(dep.Logs); n > 0 && strings.HasPrefix(dep.Logs[n-1], failurePrefix) {
+			out.RecentLogs = []string{dep.Logs[n-1]}
+			out.Hint = strings.TrimPrefix(dep.Logs[n-1], failurePrefix)
+		}
+	case busy:
+		out.Stage, out.StageLabel, out.Hint = "unknown", "节点调整中", "节点正在处理部署操作，请稍后刷新。"
+	case dep.Status == "running" || dep.Status == "deployed":
+		out.Stage, out.StageLabel, out.Hint = "ready", "已就绪", "更新的探测已确认模型就绪。"
+		out.Ready, out.ProcessAlive = true, true
+	default:
+		out.Stage, out.StageLabel, out.Hint = "starting", "启动中", "部署状态已更新，请稍后刷新。"
+	}
+	return out
+}
+
+// persistReadyAtIfEmpty 原子记录部署首次就绪或失败时间，已存在非空 ready_at 时绝不覆写。
+func (s *Service) persistReadyAtIfEmpty(ctx context.Context, depID, nowISO string) (string, error) {
+	if err := db.RunWithRetry(ctx, 3, func() error {
+		_, execErr := s.store.SQL.ExecContext(ctx, `
+UPDATE recipe_deployments
+SET ready_at = CASE WHEN COALESCE(ready_at, '') = '' THEN ? ELSE ready_at END
+WHERE id = ? AND COALESCE(ready_at, '') = ''`, nowISO, depID)
+		return execErr
+	}); err != nil {
+		return "", err
+	}
+	var saved string
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(ready_at, '') FROM recipe_deployments WHERE id = ?`, depID).Scan(&saved); err != nil {
+		return nowISO, nil
+	}
+	return saved, nil
+}
+
+// CheckDeploymentHealth 提供轻量的单部署存活健康状态接口。
+func (s *Service) CheckDeploymentHealth(ctx context.Context, depID string) (DeploymentHealthResponse, error) {
+	live, err := s.GetDeploymentLiveStatus(ctx, depID)
+	if err != nil {
+		return DeploymentHealthResponse{}, err
+	}
+	status := "unreachable"
+	var httpCode *int
+	if live.Ready {
+		status = "healthy"
+		c := 200
+		httpCode = &c
+	} else if live.Stage == "stopped" {
+		status = "node_offline"
+	}
+	return DeploymentHealthResponse{
+		DeploymentID: live.DeploymentID,
+		NodeID:       live.NodeID,
+		ModelName:    live.ModelName,
+		Mode:         live.Mode,
+		Healthy:      live.Ready,
+		Status:       status,
+		HTTPStatus:   httpCode,
+		LatencyMS:    live.LatencyMS,
+		Diagnostic:   live.Hint,
+		CheckedAt:    live.CheckedAt,
+	}, nil
+}
+
+// ParseLiveProbeOutput 解析 health_probe.sh 输出的 HTTP 状态、模型清单、脱敏日志与 nvidia-smi 显卡遥测。
+func ParseLiveProbeOutput(stdout string) LiveProbeParsed {
+	var out LiveProbeParsed
+	out.Logs = []string{}
+	normalized := strings.ReplaceAll(strings.ReplaceAll(stdout, "\r\n", "\n"), "\r", "\n")
+	inLog := false
+	// 远端日志内容不可信：日志里若出现 "__NEXUS_LOG_END__" 整行，后续伪造的状态行会被当成标记。
+	// 探针总是先输出 HTTP/ALIVE/MODELS 再输出日志段，因此这三类标记只采信日志段开始之前、且只取第一次出现。
+	logStarted := false
+
+	lines := strings.Split(normalized, "\n")
+	lastEnd := -1
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.TrimSpace(lines[i]) == "__NEXUS_LOG_END__" {
+			lastEnd = i
+			break
+		}
+	}
+	for idx, rawLine := range lines {
+		line := strings.TrimSpace(rawLine)
+		if logStarted && !inLog && (strings.HasPrefix(line, "__NEXUS_HTTP__:") || strings.HasPrefix(line, "__NEXUS_ALIVE__:") || strings.HasPrefix(line, "__NEXUS_SERVED_MODELS__:") || line == "__NEXUS_LOG_START__") {
+			continue
+		}
+		switch {
+		case line == "__NEXUS_LOG_END__" && idx == lastEnd:
+			inLog = false
+		case inLog:
+			if line != "" {
+				out.Logs = append(out.Logs, redactSecrets(line))
+			}
+		case strings.HasPrefix(line, "__NEXUS_HTTP__:") && out.hasHTTPStatus:
+		case strings.HasPrefix(line, "__NEXUS_ALIVE__:") && out.hasProcessState:
+		case strings.HasPrefix(line, "__NEXUS_HTTP__:"):
+			code, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_HTTP__:")))
+			out.HTTPCode, out.hasHTTPStatus = code, err == nil && (code == 0 || (code >= 100 && code <= 599))
+		case strings.HasPrefix(line, "__NEXUS_ALIVE__:"):
+			value := strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_ALIVE__:"))
+			out.ProcessAlive, out.hasProcessState = value == "1", value == "1" || value == "0"
+		case strings.HasPrefix(line, "__NEXUS_SERVED_MODELS__:"):
+			raw := strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_SERVED_MODELS__:"))
+			for _, m := range strings.Split(raw, ",") {
+				if cm := strings.TrimSpace(m); cm != "" {
+					out.ServedModels = append(out.ServedModels, cm)
+				}
+			}
+		case !logStarted && out.InferenceSpeed == nil && strings.HasPrefix(line, "__NEXUS_SPEED__:"):
+			out.InferenceSpeed = parseInferenceSpeed(strings.TrimPrefix(line, "__NEXUS_SPEED__:"))
+		case line == "__NEXUS_LOG_START__":
+			inLog, logStarted = true, true
+			clearGPU(&out)
+		case strings.HasPrefix(line, "__NEXUS_GPU__:"):
+			parseGPUMetricsLine(strings.TrimPrefix(line, "__NEXUS_GPU__:"), &out)
+		}
+	}
+	// 在压缩日志窗口前提取进度，避免后几行普通输出挤走分片计数。
+	if out.hasHTTPStatus && out.HTTPCode != 200 && out.hasProcessState && out.ProcessAlive {
+		out.StartupProgress = latestStartupProgress(out.Logs)
+	}
+	out.Logs = limitProbeLogs(out.Logs)
+	return out
+}
+
+func clearGPU(out *LiveProbeParsed) {
+	out.VRAMTotalGB, out.VRAMUsedGB, out.VRAMPercent, out.GPUUtilPercent, out.GPUTemperatureC = nil, nil, nil, nil, nil
+}
+
+func parseGPUMetricsLine(csvLine string, out *LiveProbeParsed) {
+	clearGPU(out)
+	parts := strings.Split(csvLine, ",")
+	if len(parts) < 2 {
+		return
+	}
+	parseNum := func(s string) (float64, bool) {
+		c := strings.TrimSpace(s)
+		if c == "" || strings.EqualFold(c, "N/A") || c == "[N/A]" || c == "-" {
+			return 0, false
+		}
+		v, err := strconv.ParseFloat(c, 64)
+		return v, err == nil
+	}
+	totMiB, okTot := parseNum(parts[0])
+	usedMiB, okUsed := parseNum(parts[1])
+	if okTot && totMiB > 0 {
+		v := roundTo(totMiB/1024.0, 2)
+		out.VRAMTotalGB = &v
+	}
+	if okUsed && usedMiB >= 0 {
+		v := roundTo(usedMiB/1024.0, 2)
+		out.VRAMUsedGB = &v
+	}
+	if okTot && totMiB > 0 && okUsed && usedMiB >= 0 {
+		pct := roundTo(minFloat(100.0, maxFloat(0.0, (usedMiB/totMiB)*100.0)), 1)
+		out.VRAMPercent = &pct
+	}
+	if len(parts) >= 3 {
+		if util, ok := parseNum(parts[2]); ok && util >= 0 {
+			v := roundTo(minFloat(100.0, util), 1)
+			out.GPUUtilPercent = &v
+		}
+	}
+	if len(parts) >= 4 {
+		if temp, ok := parseNum(parts[3]); ok && temp >= -20 && temp <= 150 {
+			v := roundTo(temp, 1)
+			out.GPUTemperatureC = &v
+		}
+	}
+}
+
+func classifyLiveStage(p LiveProbeParsed, expectedModel string, customEngine bool) (stage, label string, ready bool, hint string) {
+	if !p.hasHTTPStatus || !p.hasProcessState {
+		return "unknown", "探测数据不完整", false, "本次探针未报告完整的 HTTP 和进程状态，请重新探测。"
+	}
+	if p.HTTPCode == 200 {
+		if len(p.ServedModels) != 0 {
+			for _, model := range p.ServedModels {
+				if strings.EqualFold(model, expectedModel) {
+					return "ready", "已就绪", true, fmt.Sprintf("端口已报告目标模型「%s」。", expectedModel)
+				}
+			}
+			return "failed", "模型不匹配", false, fmt.Sprintf("当前端口报告的模型与部署目标「%s」不一致。", expectedModel)
+		}
+		if !customEngine {
+			return "starting", "等待模型确认", false, "端口已响应，尚未报告目标模型。"
+		}
+		return "ready", "已就绪", true, fmt.Sprintf("模型「%s」已就绪并通过端口探活，可立即调用。", expectedModel)
+	}
+	if !p.ProcessAlive {
+		return "failed", "进程已退出", false, "推理进程已退出且端口未监听，请检查日志中的显存或依赖提示。"
+	}
+	if progress := p.StartupProgress; progress != nil {
+		switch progress.Phase {
+		case "downloading":
+			return "downloading", "下载权重", false, "正在下载模型权重。"
+		case "loading":
+			return "loading", "加载分片", false, "引擎正在加载权重并初始化显存。"
+		case "compiling":
+			return "compiling", "编译引擎", false, "正在编译推理引擎，完成后还需确认服务就绪。"
+		}
+	}
+	return "starting", "启动中", false, "远端服务进程存活，正在完成初始化监听。"
+}
+
+func (s *Service) recordProbeFailure(depID string) int {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	if s.probeFails == nil {
+		s.probeFails = make(map[string]int)
+	}
+	s.probeFails[depID]++
+	return s.probeFails[depID]
+}
+
+func (s *Service) resetProbeFailure(depID string) {
+	s.probeMu.Lock()
+	defer s.probeMu.Unlock()
+	delete(s.probeFails, depID)
+}
+
+func (s *Service) nodeActiveDeploymentIDs(ctx context.Context, nodeID, mode string) ([]string, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM recipe_deployments
+WHERE node_id = ? AND mode = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, nodeID, mode)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func removeStringFromSlice(src []string, target string) []string {
+	out := make([]string, 0, len(src))
+	for _, item := range src {
+		if item != target {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func derefString(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+// writeBackNodeGPUGuarded 在节点操作锁、本机操作代际号及活跃部署集合指纹三重守卫下回写显卡遥测，
+// 防止长达 20 秒的无锁探针在节点重置/停服/替换后迟到覆盖纯净卡的显存导致“假满载变砖”。
+func (s *Service) writeBackNodeGPUGuarded(ctx context.Context, dep RecipeDeploymentOut, expectedEpoch uint64, expectedActiveIDs []string, ticket gpuProbeTicket, usedGB, totalGB, utilPct, temp *float64) bool {
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return false
+	}
+	if s.nodeLocks != nil {
+		unlock, acquired, err := s.nodeLocks.TryLock(ctx, "recipes:node:"+dep.Mode+":"+dep.NodeID, 15*time.Second)
+		if err != nil || !acquired {
+			// 节点正在执行重置、停服、部署或重载操作，本次探针快照已过时，直接放弃回写。
+			return false
+		}
+		defer unlock()
+	}
+	if s.nodeEpoch(dep.NodeID) != expectedEpoch {
+		return false
+	}
+	// 把集合校验放进同一条写入语句，避免检查后、写入前同卡部署又发生变化。
+	// id 是主键，活跃总数相等且没有集合外成员时，两个集合才相同。
+	const active = ` FROM recipe_deployments d WHERE d.node_id=pool_nodes.id
+		AND d.mode=pool_nodes.mode AND d.status IN (` + core.ActiveDeploymentStatusSQLIn + `)`
+	where := nodeGPUWhere + " AND mode=? AND (SELECT COUNT(*)" + active + ")=?"
+	args := []any{dep.NodeID, dep.Mode, len(expectedActiveIDs)}
+	if len(expectedActiveIDs) > 0 {
+		marks := strings.Repeat(",?", len(expectedActiveIDs))[1:]
+		where += " AND NOT EXISTS (SELECT 1" + active + " AND d.id NOT IN (" + marks + "))"
+		for _, id := range expectedActiveIDs {
+			args = append(args, id)
+		}
+	}
+	return s.updateNodeGPU(ctx, ticket, usedGB, totalGB, utilPct, temp, where, args...)
+}
+
+const nodeGPUWhere = "WHERE id = ? AND status IN ('running', 'warm')"
+
+// 采样开始时从主库获取单调序号，避免依赖控制面时钟同步。复用节点编号时校验创建时间。
+type gpuProbeTicket struct {
+	seq     int64
+	created string
+}
+
+func (s *Service) issueGPUProbe(ctx context.Context, nodeID string) (gpuProbeTicket, error) {
+	var ticket gpuProbeTicket
+	err := db.RunWithRetry(ctx, 3, func() error {
+		return s.store.SQL.QueryRowContext(ctx, "UPDATE pool_nodes SET gpu_revision=gpu_revision+1 "+nodeGPUWhere+" RETURNING gpu_revision,created_at", nodeID).Scan(&ticket.seq, &ticket.created)
+	})
+	return ticket, err
+}
+func (s *Service) writeBackNodeGPU(ctx context.Context, nodeID string, usedGB, totalGB, utilPct *float64) {
+	if ticket, err := s.issueGPUProbe(ctx, nodeID); err == nil {
+		s.updateNodeGPU(ctx, ticket, usedGB, totalGB, utilPct, nil, nodeGPUWhere, nodeID)
+	}
+}
+
+func (s *Service) updateNodeGPU(ctx context.Context, ticket gpuProbeTicket, usedGB, totalGB, utilPct, temp *float64, where string, keys ...any) bool {
+	where += " AND created_at=? AND gpu_sample_revision<? AND gpu_revision>=?"
+	args := append([]any{ticket.seq, temp, usedGB, totalGB, utilPct, usedGB != nil, utilPct != nil, core.UTCNowISO()}, keys...)
+	args = append(args, ticket.created, ticket.seq, ticket.seq)
+	var updated int64
+	err := db.RunWithRetry(ctx, 3, func() error {
+		result, err := s.store.SQL.ExecContext(ctx, `
+UPDATE pool_nodes SET
+ gpu_sample_revision=?,gpu_temperature_c=COALESCE(?,gpu_temperature_c),
+	vram_used_gb = COALESCE(?, vram_used_gb),
+	vram_total_gb = COALESCE(?, vram_total_gb),
+	gpu_util_percent = COALESCE(?, gpu_util_percent),
+	vram_used_observed = vram_used_observed OR ?,
+	gpu_util_observed = gpu_util_observed OR ?,
+	updated_at = ?
+`+where, args...)
+		if err != nil {
+			return err
+		}
+		updated, err = result.RowsAffected()
+		return err
+	})
+	if err != nil {
+		slog.Warn("回写显卡遥测失败，已丢弃本次采样", "错误类型", fmt.Sprintf("%T", err))
+		return false
+	}
+	return updated == 1
+}

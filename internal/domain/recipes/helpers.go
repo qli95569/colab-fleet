@@ -1,0 +1,272 @@
+// 包 recipes 的数据库行扫描、工作流参数抽取、导出脱敏与输入安全校验辅助函数。
+package recipes
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/qli95569/colab-nexus-v2/internal/core"
+)
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanRecipeRow(sc rowScanner) (RecipeOut, error) {
+	var (
+		out     RecipeOut
+		builtin int
+		wfRaw   string
+		epRaw   string
+	)
+	err := sc.Scan(
+		&out.ID, &out.Name, &out.Category, &out.Description, &builtin, &out.DefaultGPU,
+		&out.EstimatedVRAMGB, &out.EstimatedDiskGB, &out.ModelRepo, &out.LicenseName,
+		&out.ParamsB, &out.DefaultQuant, &out.ReleaseLabel, &out.SourceURL,
+		&wfRaw, &epRaw, &out.CreatedAt, &out.UpdatedAt,
+	)
+	if err != nil {
+		return RecipeOut{}, err
+	}
+	out.Builtin = builtin == 1
+	out.WorkflowJSON = map[string]any{}
+	_ = json.Unmarshal([]byte(wfRaw), &out.WorkflowJSON)
+	out.ExtractedParams = []map[string]any{}
+	_ = json.Unmarshal([]byte(epRaw), &out.ExtractedParams)
+	out.DefaultVRAMGB = EstimateDynamicVRAMGB(out, nil)
+	return out, nil
+}
+
+var nonFormWorkflowKeys = map[string]bool{
+	"install_script": true, "start_command": true, "health_path": true,
+	"service_port": true, "packages": true, "pipeline_kind": true,
+	"ignore_patterns": true, "engine": true, "gateway_protocol": true,
+}
+
+var paramLabelMap = map[string]string{
+	"model_id": "开源模型仓库标识", "quantization": "动态量化方式", "quant_tag": "GGUF 量化档位",
+	"max_model_len": "最大上下文长度", "ctx_size": "上下文窗口大小", "ngl": "显卡卸载层数",
+	"port": "服务监听端口", "steps": "推理步数", "frames": "生成帧数", "fps": "视频帧率",
+	"resolution": "输出分辨率", "voice": "默认音色或曲风",
+}
+
+func extractTunableParams(wf map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(wf))
+	for k, v := range wf {
+		if nonFormWorkflowKeys[k] || isSensitiveKey(k) {
+			continue
+		}
+		typ := "string"
+		switch v.(type) {
+		case int, int64, float64:
+			typ = "number"
+		case bool:
+			typ = "boolean"
+		case string:
+			typ = "string"
+		default:
+			continue
+		}
+		label := paramLabelMap[k]
+		if label == "" {
+			label = k
+		}
+		out = append(out, map[string]any{
+			"key":     k,
+			"label":   label,
+			"type":    typ,
+			"default": v,
+		})
+	}
+	return out
+}
+
+// boundarySecretKVRe 补齐等号或冒号紧邻词边界形式的敏感键值对脱敏（如嵌套日志中的 xxx=client_secret=...）。
+var boundarySecretKVRe = regexp.MustCompile(`(?i)(\b(?:x-api-key|client_secret|access_token|refresh_token)[ \t]*[:=][ \t]*)(?:\[已脱敏\]|[^\s&,'";]+)`)
+
+// redactSecrets 复用全局统一的 core.RedactSecrets 对远端报错、日志及配方导出文本中的全类凭据执行脱敏，并清理空字节与非法 UTF-8。
+func redactSecrets(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	clean := strings.ReplaceAll(strings.ToValidUTF8(raw, ""), "\x00", "")
+	clean = core.RedactSecrets(clean)
+	return boundarySecretKVRe.ReplaceAllString(clean, "${1}[已脱敏]")
+}
+
+func isSensitiveKey(keyHint string) bool {
+	lk := strings.ToLower(keyHint)
+	for _, kw := range []string{"token", "secret", "password", "api_key", "apikey", "credential", "cookie", "authorization"} {
+		if strings.Contains(lk, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func sanitizeExportParams(items []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(items))
+	for _, item := range items {
+		cp := make(map[string]any, len(item))
+		keyName := toString(item["key"])
+		sensitive := isSensitiveKey(keyName)
+		for k, val := range item {
+			if sensitive && k == "default" {
+				cp[k] = "[已脱敏]"
+			} else {
+				cp[k] = sanitizeExportAny(val, k)
+			}
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+func sanitizeExportAny(v any, keyHint string) any {
+	if isSensitiveKey(keyHint) {
+		return "[已脱敏]"
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(x))
+		for k, val := range x {
+			cp[k] = sanitizeExportAny(val, k)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(x))
+		for i, val := range x {
+			cp[i] = sanitizeExportAny(val, keyHint)
+		}
+		return cp
+	case string:
+		return redactSecrets(x)
+	default:
+		return v
+	}
+}
+
+func hasDisallowedControl(s string, allowNewline bool) bool {
+	for _, r := range s {
+		if r == 0x7F {
+			return true
+		}
+		if r < 0x20 {
+			if allowNewline && (r == '\n' || r == '\r' || r == '\t') {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("来源链接仅允许合法 http 或 https 地址")
+	}
+	if u.User != nil {
+		return fmt.Errorf("来源链接严禁内嵌账号密码凭据")
+	}
+	return nil
+}
+
+func validateRuntimeTuning(cfg *RuntimeTuningConfig, protocol string) error {
+	proto := strings.ToLower(strings.TrimSpace(protocol))
+	isChat := proto == "" || proto == "openai-chat"
+	if isChat {
+		if cfg.ThinkingMode == "" {
+			cfg.ThinkingMode = "auto"
+		}
+		if cfg.ThinkingMode != "auto" && cfg.ThinkingMode != "on" && cfg.ThinkingMode != "off" {
+			return fmt.Errorf("%w: thinking_mode 仅支持 auto/on/off", ErrBadRequest)
+		}
+	} else {
+		// 非对话模态（图像/视频/音频）不携带思考开关字段，避免保存时污染配置
+		if cfg.ThinkingMode != "" && cfg.ThinkingMode != "auto" && cfg.ThinkingMode != "on" && cfg.ThinkingMode != "off" {
+			return fmt.Errorf("%w: thinking_mode 仅支持 auto/on/off", ErrBadRequest)
+		}
+		cfg.ThinkingMode = ""
+	}
+	if cfg.Preset != nil {
+		preset := strings.ToLower(strings.TrimSpace(*cfg.Preset))
+		valid := preset == "" || preset == "balanced"
+		if isChat {
+			valid = valid || preset == "coding" || preset == "creative" || preset == "fast_no_think"
+		} else {
+			valid = valid || preset == "fast" || preset == "high_quality"
+		}
+		if !valid {
+			return fmt.Errorf("%w: 当前协议不支持该热调预设", ErrBadRequest)
+		}
+		cfg.Preset = &preset
+	}
+	if cfg.Resolution != nil && strings.TrimSpace(*cfg.Resolution) != "" {
+		// 与网关 parseResolutionWH 一致，避免保存后被静默忽略。
+		raw := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(*cfg.Resolution)), "×", "x")
+		x, y, ok := strings.Cut(raw, "x")
+		w, we := strconv.Atoi(strings.TrimSpace(x))
+		h, he := strconv.Atoi(strings.TrimSpace(y))
+		if !ok || we != nil || he != nil || w < 256 || h < 256 || w > 2048 || h > 2048 {
+			return fmt.Errorf("%w: 分辨率宽高应在 256~2048 之间", ErrBadRequest)
+		}
+		formatted := fmt.Sprintf("%dx%d", w, h)
+		cfg.Resolution = &formatted
+	}
+	if cfg.TopP != nil && !(*cfg.TopP >= 0 && *cfg.TopP <= 1) || cfg.TopK != nil && *cfg.TopK < -1 || cfg.PresencePenalty != nil && !(*cfg.PresencePenalty >= -2 && *cfg.PresencePenalty <= 2) || cfg.MaxTokens != nil && *cfg.MaxTokens < 1 || cfg.GuidanceScale != nil && !(*cfg.GuidanceScale >= 0 && *cfg.GuidanceScale <= 30) {
+		return fmt.Errorf("%w: 请检查 top_p（0~1）、top_k（至少 -1）、presence_penalty（-2~2）、max_tokens（正整数）和 guidance_scale（0~30）", ErrBadRequest)
+	}
+	if cfg.Temperature != nil && (*cfg.Temperature < 0 || *cfg.Temperature > 2.0) {
+		return fmt.Errorf("%w: temperature 必须在 0~2 之间", ErrBadRequest)
+	}
+	if cfg.Steps != nil && (*cfg.Steps < 1 || *cfg.Steps > 200) {
+		return fmt.Errorf("%w: steps 必须在 1~200 之间", ErrBadRequest)
+	}
+	if cfg.Frames != nil && (*cfg.Frames < 9 || *cfg.Frames > 362) {
+		return fmt.Errorf("%w: frames 必须在 9~362 之间", ErrBadRequest)
+	}
+	if cfg.FPS != nil && (*cfg.FPS < 4 || *cfg.FPS > 60) {
+		return fmt.Errorf("%w: fps 必须在 4~60 之间", ErrBadRequest)
+	}
+	if cfg.N != nil && (*cfg.N < 1 || *cfg.N > 4) {
+		return fmt.Errorf("%w: n 必须在 1~4 之间", ErrBadRequest)
+	}
+	if cfg.Voice != nil && utf8.RuneCountInString(*cfg.Voice) > 512 {
+		return fmt.Errorf("%w: voice 曲风/音色描述最长允许 512 字符", ErrBadRequest)
+	}
+	if cfg.Speed != nil && (*cfg.Speed < 0.25 || *cfg.Speed > 4.0) {
+		return fmt.Errorf("%w: speed 必须在 0.25~4.0 之间", ErrBadRequest)
+	}
+	if cfg.ResponseFormat != nil {
+		rf := strings.ToLower(strings.TrimSpace(*cfg.ResponseFormat))
+		if proto == "audio-transcriptions" {
+			if rf != "json" && rf != "text" && rf != "srt" && rf != "vtt" {
+				return fmt.Errorf("%w: 语音转写 response_format 仅支持 json、text、srt 或 vtt", ErrBadRequest)
+			}
+		} else if rf != "wav" && rf != "mp3" {
+			return fmt.Errorf("%w: response_format 仅支持 wav 或 mp3", ErrBadRequest)
+		}
+		cfg.ResponseFormat = &rf
+	}
+	return nil
+}
+
+func minFloat(a, b float64) float64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxFloat(a, b float64) float64 {
+	if a > b {
+		return a
+	}
+	return b
+}

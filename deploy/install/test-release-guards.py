@@ -1,0 +1,350 @@
+"""离线回归测试：覆盖 E-12（无 .git 源码树反向差集拦截）、15-F-12（Go buildinfo 标签、版本边界、LF/BOM）及 15-F-07（编排与 Caddy 示例）。"""
+
+from contextlib import redirect_stderr, redirect_stdout
+import importlib.util
+import io
+import json
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+import zipfile
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_module(name, rel_path):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / rel_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+eps = load_module("export_public_source", "scripts/export-public-source.py")
+vr = load_module("verify_release", "scripts/verify-release.py")
+
+
+def encode_uvarint(value):
+    out = bytearray()
+    while value >= 0x80:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def make_go_buildinfo(*, go_version="go1.26.5", main_path=vr.EXPECTED_MODULE + "/cmd/colab-nexus",
+                      mod_path=vr.EXPECTED_MODULE, tags="with_quic,with_utls", version="2.2.29",
+                      cgo_enabled="0", trimpath="true", ldflags=None, extra_build=()):
+    lines = [f"path\t{main_path}", f"mod\t{mod_path}\t(devel)\t", "build\t-buildmode=exe"]
+    if cgo_enabled is not None:
+        lines.append(f"build\tCGO_ENABLED={cgo_enabled}")
+    if trimpath is not None:
+        lines.append(f"build\t-trimpath={trimpath}")
+    if tags is not None:
+        lines.append(f"build\t-tags={tags}")
+    if ldflags is None:
+        ldflags = f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v{version} -X {vr.EXPECTED_MODULE}/internal/core.BuildTime=2026-12-15T00:00:00Z"'
+    if ldflags != "":
+        lines.append(f"build\t-ldflags={ldflags}")
+    for item in extra_build:
+        lines.append(f"build\t{item}")
+    mod_blob = vr.MODINFO_START + ("\n".join(lines) + "\n").encode("utf-8") + vr.MODINFO_END
+    ver_blob = go_version.encode("ascii")
+    header = vr.BUILDINFO_MAGIC + bytes([8, 2]) + bytes(16)
+    return header + encode_uvarint(len(ver_blob)) + ver_blob + encode_uvarint(len(mod_blob)) + mod_blob
+
+
+def make_binary(name, version, *, buildinfo=None, extra_body=None, real_sections=True):
+    if name.endswith(".exe"):
+        head = bytearray(64 + 24 + 240)
+        head[:2] = b"MZ"
+        head[60:64] = (64).to_bytes(4, "little")
+        head[64:70] = b"PE\0\0\x64\x86"
+        if real_sections:
+            head[64 + 6:64 + 8] = (1).to_bytes(2, "little")
+        head[64 + 20:64 + 22] = (240).to_bytes(2, "little")
+        head[64 + 24:64 + 26] = (0x20B).to_bytes(2, "little")
+        head[64 + 24 + 68:64 + 24 + 70] = (2).to_bytes(2, "little")
+        head = bytes(head)
+    else:
+        machine = 62 if name == vr.AMD64 else 183
+        head = bytearray(64)
+        head[:6] = b"\x7fELF\x02\x01"
+        head[18:20] = machine.to_bytes(2, "little")
+        if real_sections:
+            head[56:58] = (1).to_bytes(2, "little")
+        head = bytes(head)
+    body = extra_body if extra_body is not None else (b"\0v" + version.encode("ascii") + b"\0")
+    bi = buildinfo if buildinfo is not None else make_go_buildinfo(version=version)
+    return head + name.encode("ascii") + body + bi
+
+
+def build_synthetic_release(folder, version, *, binary_overrides=None, script_overrides=None, mode_overrides=None):
+    folder.mkdir(parents=True, exist_ok=True)
+    files = {
+        "README.md": b"demo\n",
+        "go.mod": b"module github.com/qli95569/colab-nexus-v2\n",
+        "go.sum": b"",
+        "cmd/colab-nexus/main.go": b"package main\n",
+        "web/package.json": json.dumps({"name": "colab-nexus-v2-web", "version": version}).encode("utf-8") + b"\n",
+        "deploy/windows/start.cmd": b"cmd\r\n",
+        "deploy/windows/使用说明.txt": b"help\n",
+        "deploy/windows/install-wsl2.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "deploy/windows/wsl2-window.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "deploy/windows/install-wsl2-guest.sh": b"#!/usr/bin/env bash\necho guest\n",
+        "scripts/build-release.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "scripts/start.ps1": b"\xef\xbb\xbf# ok\r\n",
+        "scripts/start.sh": b"#!/usr/bin/env bash\necho start\n",
+        "LICENSE": b"license\n",
+        "install.sh": b"#!/usr/bin/env bash\necho ok\n",
+        "i": b"#!/usr/bin/env bash\necho short\n",
+        "internal/infra/db/migrations/0001_init.sql": b"select 1;\n",
+        vr.NOTICES: b"notices\n",
+    }
+    if script_overrides:
+        files.update(script_overrides)
+    overrides = binary_overrides or {}
+    modes = mode_overrides or {}
+    for name in vr.BINARIES:
+        files[name] = overrides.get(name, make_binary(name, version))
+    for name in (vr.ASSETS & files.keys()):
+        (folder / name).write_bytes(files[name])
+    with zipfile.ZipFile(folder / vr.SOURCE, "w") as archive:
+        archive.comment = b"a" * 40
+        for name, content in files.items():
+            if name in vr.BINARIES or name == vr.NOTICES:
+                continue
+            zi = zipfile.ZipInfo(f"colab-fleet-{version}/{name}")
+            default_mode = 0o755 if name in vr.ENTRY_SHELL_SCRIPTS else 0o644
+            perm = modes.get(name, default_mode)
+            zi.external_attr = (stat.S_IFREG | perm) << 16
+            archive.writestr(zi, content)
+    with zipfile.ZipFile(folder / vr.DESKTOP, "w") as archive:
+        for arc_name, src_key in vr.WINDOWS_MEMBERS.items():
+            archive.writestr(arc_name, files[src_key])
+    with zipfile.ZipFile(folder / vr.THIRD, "w") as archive:
+        archive.writestr(vr.NOTICES, files[vr.NOTICES])
+        for item in ("go-modules/example.zip", "go-toolchain/LICENSE", "npm/example/package.json"):
+            archive.writestr(item, b"demo")
+    (folder / vr.SUMS).write_text(
+        "".join(f"{vr.sha256(folder / name)}  {name}\n" for name in sorted(vr.ASSETS)),
+        encoding="utf-8",
+    )
+
+
+class ExportNoGitGuards(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.tree = self.tmp / "tree"
+        self.tree.mkdir()
+        self.version = "v2.2.29"
+        self.prefix = "colab-fleet-2.2.29/"
+        self.base_files = {
+            "README.md": b"demo\n",
+            "go.mod": b"module example\n",
+            "cmd/colab-nexus/main.go": b"package main\n",
+            "internal/app/server.go": b"package app\n",
+            "web/dist/.keep": b"",
+            "install.sh": b"#!/usr/bin/env bash\n",
+        }
+        for rel, data in self.base_files.items():
+            p = self.tree / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(data)
+        self.archive_path = self.tmp / "tag.zip"
+        with zipfile.ZipFile(self.archive_path, "w") as z:
+            z.comment = b"b" * 40
+            for rel, data in self.base_files.items():
+                z.writestr(self.prefix + rel, data)
+
+    def test_clean_tree_with_allowed_build_outputs_passes(self):
+        (self.tree / "web/node_modules/pkg").mkdir(parents=True)
+        (self.tree / "web/node_modules/pkg/index.js").write_bytes(b"mod")
+        (self.tree / "web/dist/assets").mkdir(parents=True)
+        (self.tree / "web/dist/assets/app.js").write_bytes(b"bundle")
+        dist_dir = self.tree / "dist"
+        dist_dir.mkdir()
+        (dist_dir / "colab-nexus-v2-linux-amd64").write_bytes(b"bin")
+        with zipfile.ZipFile(self.archive_path) as z:
+            eps.verify_no_git_tree(self.tree, z, self.prefix, self.version, excluded_dirs=[dist_dir])
+
+    def test_extra_untracked_go_file_is_blocked(self):
+        extra = self.tree / "internal/app/injected_backdoor.go"
+        extra.write_bytes(b"package app\n")
+        with zipfile.ZipFile(self.archive_path) as z:
+            with self.assertRaisesRegex(ValueError, "多余文件.*injected_backdoor"):
+                eps.verify_no_git_tree(self.tree, z, self.prefix, self.version)
+
+    def test_extra_root_file_is_blocked(self):
+        (self.tree / ".env").write_bytes(b"SECRET=1\n")
+        with zipfile.ZipFile(self.archive_path) as z:
+            with self.assertRaisesRegex(ValueError, "多余文件.*\\.env"):
+                eps.verify_no_git_tree(self.tree, z, self.prefix, self.version)
+
+    def test_excluded_dir_inside_source_tree_cannot_bypass_audit(self):
+        extra = self.tree / "internal/app/sneaky.go"
+        extra.write_bytes(b"package app\n")
+        with zipfile.ZipFile(self.archive_path) as z:
+            with self.assertRaisesRegex(ValueError, "多余文件.*sneaky"):
+                eps.verify_no_git_tree(self.tree, z, self.prefix, self.version,
+                                       excluded_dirs=[self.tree / "internal/app"])
+
+
+class VerifyReleaseHardening(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
+
+    def test_valid_release_with_go_buildinfo_and_clean_scripts_passes(self):
+        folder = self.root / "ok"
+        build_synthetic_release(folder, "2.2.29")
+        vr.verify(folder, "v2.2.29")
+
+    def test_missing_required_build_tags_rejected(self):
+        for bad_tags in (None, "", "with_quic", "with_utls", "other_tag"):
+            with self.subTest(bad_tags=bad_tags):
+                folder = self.root / f"tags-{bad_tags}"
+                bad_bin = make_binary(vr.AMD64, "2.2.29", buildinfo=make_go_buildinfo(tags=bad_tags))
+                build_synthetic_release(folder, "2.2.29", binary_overrides={vr.AMD64: bad_bin})
+                with self.assertRaisesRegex(ValueError, "构建标签"):
+                    vr.verify(folder, "v2.2.29")
+
+    def test_wrong_module_path_rejected(self):
+        folder = self.root / "wrong-mod"
+        bad_bin = make_binary(vr.AMD64, "2.2.29",
+                              buildinfo=make_go_buildinfo(main_path="evil.invalid/cmd", mod_path="evil.invalid"))
+        build_synthetic_release(folder, "2.2.29", binary_overrides={vr.AMD64: bad_bin})
+        with self.assertRaisesRegex(ValueError, "主模块路径"):
+            vr.verify(folder, "v2.2.29")
+
+    def test_real_executable_missing_buildinfo_rejected(self):
+        folder = self.root / "no-buildinfo"
+        bad_bin = make_binary(vr.AMD64, "2.2.29", buildinfo=b"\0" * 4096)
+        build_synthetic_release(folder, "2.2.29", binary_overrides={vr.AMD64: bad_bin})
+        with self.assertRaisesRegex(ValueError, "构建信息段"):
+            vr.verify(folder, "v2.2.29")
+
+    def test_version_substring_false_positives_rejected(self):
+        for fake in (b"xyzv2.2.29\0", b"XYZv2.2.29\0", b"pkg/v2.2.29\0", b"1v2.2.29\0",
+                     b"foo?v2.2.29\0", b"app-v2.2.29\0", b"\02.2.29\0"):
+            with self.subTest(fake=fake):
+                folder = self.root / f"ver-{abs(hash(fake))}"
+                bad_bin = make_binary(vr.AMD64, "2.2.29", extra_body=fake)
+                build_synthetic_release(folder, "2.2.29", binary_overrides={vr.AMD64: bad_bin})
+                with self.assertRaisesRegex(ValueError, "内嵌版本标记"):
+                    vr.verify(folder, "v2.2.29")
+
+    def test_install_sh_and_short_script_reject_crlf_and_bom(self):
+        cases = [
+            ("install-crlf", {"install.sh": b"#!/usr/bin/env bash\r\necho ok\r\n"}, "CR/CRLF"),
+            ("install-bom", {"install.sh": b"\xef\xbb\xbf#!/usr/bin/env bash\necho ok\n"}, "BOM"),
+            ("short-crlf", {"i": b"#!/usr/bin/env bash\r\necho short\r\n"}, "CR/CRLF"),
+            ("short-bom", {"i": b"\xef\xbb\xbf#!/usr/bin/env bash\necho short\n"}, "BOM"),
+            ("guest-crlf", {"deploy/windows/install-wsl2-guest.sh": b"#!/usr/bin/env bash\r\necho g\r\n"}, "CR/CRLF"),
+            ("start-bom", {"scripts/start.sh": b"\xef\xbb\xbf#!/usr/bin/env bash\necho s\n"}, "BOM"),
+        ]
+        for label, overrides, expected in cases:
+            with self.subTest(label=label):
+                folder = self.root / label
+                build_synthetic_release(folder, "2.2.29", script_overrides=overrides)
+                with self.assertRaisesRegex(ValueError, expected):
+                    vr.verify(folder, "v2.2.29")
+
+    def test_ldflags_prefix_collision_missing_and_wrong_pkg_rejected(self):
+        cases = [
+            ("prefix-collision", "2.2.4", f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=v2.2.45"'),
+            ("missing-ldflags", "2.2.29", ""),
+            ("missing-version-flag", "2.2.29", '"-s -w"'),
+            ("wrong-pkg-symbol", "2.2.29", '"-s -w -X wrong/pkg.Version=v2.2.29"'),
+            ("no-v-prefix-on-current", "2.2.29", f'"-s -w -X {vr.EXPECTED_VERSION_SYMBOL}=2.2.29"'),
+        ]
+        for label, ver, bad_ldflags in cases:
+            with self.subTest(label=label):
+                folder = self.root / f"ldflags-{label}"
+                bad_bin = make_binary(vr.AMD64, ver, buildinfo=make_go_buildinfo(version=ver, ldflags=bad_ldflags))
+                build_synthetic_release(folder, ver, binary_overrides={vr.AMD64: bad_bin})
+                with self.assertRaisesRegex(ValueError, "内嵌版本符号"):
+                    vr.verify(folder, "v" + ver)
+
+    def test_cgo_and_trimpath_enforced(self):
+        for label, kwargs, expected in [
+            ("cgo-enabled-1", {"cgo_enabled": "1"}, "CGO_ENABLED=0"),
+            ("cgo-missing", {"cgo_enabled": None}, "CGO_ENABLED=0"),
+            ("trimpath-false", {"trimpath": "false"}, "-trimpath=true"),
+            ("trimpath-missing", {"trimpath": None}, "-trimpath=true"),
+        ]:
+            with self.subTest(label=label):
+                folder = self.root / f"flags-{label}"
+                bad_bin = make_binary(vr.AMD64, "2.2.29", buildinfo=make_go_buildinfo(version="2.2.29", **kwargs))
+                build_synthetic_release(folder, "2.2.29", binary_overrides={vr.AMD64: bad_bin})
+                with self.assertRaisesRegex(ValueError, expected):
+                    vr.verify(folder, "v2.2.29")
+
+    def test_entry_script_exec_bits_ps1_bom_and_web_package_version_enforced(self):
+        for script_name in vr.ENTRY_SHELL_SCRIPTS:
+            with self.subTest(non_exec=script_name):
+                folder = self.root / ("noexec-" + script_name.replace("/", "_"))
+                build_synthetic_release(folder, "2.2.29", mode_overrides={script_name: 0o644})
+                with self.assertRaisesRegex(ValueError, "可执行权限位"):
+                    vr.verify(folder, "v2.2.29")
+        for ps_name in vr.KEY_POWERSHELL_SCRIPTS:
+            with self.subTest(no_bom=ps_name):
+                folder = self.root / ("nobom-" + ps_name.replace("/", "_"))
+                build_synthetic_release(folder, "2.2.29", script_overrides={ps_name: b"# missing bom\r\n"})
+                with self.assertRaisesRegex(ValueError, "UTF-8 BOM"):
+                    vr.verify(folder, "v2.2.29")
+        folder = self.root / "web-version-drift"
+        build_synthetic_release(folder, "2.2.29", script_overrides={"web/package.json": b'{"version":"2.2.28"}\n'})
+        with self.assertRaisesRegex(ValueError, r"web/package\.json"):
+            vr.verify(folder, "v2.2.29")
+
+
+class ComposeAndCaddyGuards(unittest.TestCase):
+    def test_scaled_compose_and_gateway_caddyfile_bridge_alignment(self):
+        compose = (REPO_ROOT / "deploy/docker-compose.scaled.yml").read_text(encoding="utf-8")
+        self.assertIn('NEXUS_FRONT_PROXY: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"', compose)
+        self.assertIn('subnet: "${NEXUS_BRIDGE_SUBNET:-172.28.0.0/24}"', compose)
+        self.assertIn('gateway: "${NEXUS_BRIDGE_GATEWAY:-172.28.0.1}"', compose)
+        self.assertNotIn('NEXUS_FRONT_PROXY:-127.0.0.1/32', compose)
+        self.assertNotIn('10.0.0.0/8', compose)
+        self.assertNotIn('172.16.0.0/12', compose)
+        self.assertNotIn('192.168.0.0/16', compose)
+        control_block = compose.split("  control:", 1)[1].split("  gateway:", 1)[0]
+        gateway_block = compose.split("  gateway:", 1)[1].split("  gateway-proxy:", 1)[0]
+        proxy_block = compose.split("  gateway-proxy:", 1)[1].split("  worker:", 1)[0]
+        self.assertIn('COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_FRONT_PROXY:-172.28.0.1/32}"', control_block)
+        self.assertIn('COLAB_NEXUS_TRUSTED_PROXIES: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}/32"', gateway_block)
+        self.assertIn('ipv4_address: "${NEXUS_GATEWAY_PROXY_IP:-172.28.0.250}"', proxy_block)
+        self.assertGreaterEqual(compose.count('COLAB_NEXUS_PUBLIC_BASE_URL:'), 2)
+        self.assertIn("condition: service_healthy", proxy_block)
+
+        gw_caddy = (REPO_ROOT / "deploy/gateway.Caddyfile").read_text(encoding="utf-8")
+        self.assertIn("trusted_proxies static {$NEXUS_FRONT_PROXY:172.28.0.1/32}", gw_caddy)
+        self.assertIn("header_up -X-Real-IP", gw_caddy)
+
+    def test_dockerfile_version_arg_and_proxy_bypass_healthcheck(self):
+        dockerfile = (REPO_ROOT / "deploy/Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("ARG VERSION=dev", dockerfile)
+        self.assertIn("-X github.com/qli95569/colab-nexus-v2/internal/core.Version=${VERSION}", dockerfile)
+        self.assertIn("python -I -c", dockerfile)
+        self.assertIn("ProxyHandler({})", dockerfile)
+        live_test = (REPO_ROOT / "deploy/test-container-live.sh").read_text(encoding="utf-8")
+        self.assertIn("ProxyHandler({})", live_test)
+        self.assertIn("python -I", live_test)
+
+    def test_caddyfile_example_header_hygiene_and_streaming_isolation(self):
+        example = (REPO_ROOT / "deploy/Caddyfile.example").read_text(encoding="utf-8")
+        self.assertNotIn("header_up X-Real-IP", example)
+        self.assertNotIn("header_up X-Forwarded-Proto", example)
+        self.assertGreaterEqual(example.count("header_up -X-Real-IP"), 2)
+        streaming_block = example.split("handle @streaming", 1)[1].split("handle {", 1)[0]
+        self.assertNotIn("encode ", streaming_block)
+        self.assertIn("flush_interval -1", streaming_block)
+        self.assertIn("encode zstd gzip", example.split("handle {", 1)[1])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

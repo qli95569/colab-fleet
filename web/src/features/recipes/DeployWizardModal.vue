@@ -1,0 +1,872 @@
+<script setup lang="ts">
+import { nodeBudget } from "./vramEstimate";
+// 模型一键部署向导弹窗（空闲够显存卡精准锁定、大卡同卡混部 vs 替换旧模型双选、可视化分段显存进度条与 10 档上下文选择）
+import { computed, reactive, ref, watch } from "vue";
+import { useRouter } from "vue-router";
+import { isDiscoveredCloud } from "@/features/accounts/remoteNode";
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  HardDrive,
+  Layers,
+  RefreshCw,
+  Rocket,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal
+} from "lucide-vue-next";
+import { ApiError, apiFetch } from "@/shared/api/client";
+import type { components } from "@/shared/api/schema.generated";
+import { useUiStore } from "@/shared/stores/uiStore";
+import { useDraftStore } from "@/shared/stores/draftStore";
+import { formatDeploymentNode, formatNodeLabel, maskDeploymentText } from "@/shared/utils/format";
+import { playgroundModality, toCompatibleDraftModality } from "../playground/audioCapabilities";
+import ModalDialog from "@/shared/components/ModalDialog.vue";
+import { useVramMatrix, describeEstimate } from "./useVramMatrix";
+import DeploySuccessView from "./DeploySuccessView.vue";
+import FixedKeySwitch from "../deployments/FixedKeySwitch.vue";
+import {
+  CONTEXT_PRESETS,
+  VRAM_SAFE_FRACTION,
+  formatQuantLabel,
+  matchesContextPreset
+} from "./vramEstimate";
+import {
+  evaluateDiskBudget,
+  formatSshEndpoint,
+  isSshNode,
+  nodeBillingHint,
+  isExclusivelyLocked,
+  nodeSourceBadgeClass,
+  nodeSourcePrefix,
+  nodeSourceShortLabel,
+  pickDefaultDeployNode
+} from "./nodeSource";
+
+type RecipeOut = components["schemas"]["RecipeOut"];
+type PoolNodeOut = components["schemas"]["PoolNodeOut"];
+type RecipeDeploymentOut = components["schemas"]["RecipeDeploymentOut"];
+
+interface ExtractedParam {
+  key: string;
+  label?: string;
+  type?: string;
+  default?: unknown;
+  options?: string[];
+}
+
+const props = withDefaults(
+  defineProps<{
+    open: boolean;
+    recipe: RecipeOut | null;
+    nodes: PoolNodeOut[];
+    activeDeployments: RecipeDeploymentOut[];
+    preferredNodeId?: string;
+  }>(),
+  { preferredNodeId: "" }
+);
+
+const emit = defineEmits<{
+  (e: "update:open", value: boolean): void;
+  (e: "deployed", dep: RecipeDeploymentOut, replaced: string[]): void;
+}>();
+
+const router = useRouter();
+const ui = useUiStore();
+const draftStore = useDraftStore();
+
+const selectedNodeId = ref("");
+const mustReselectNode = ref(false);
+let hasExplicitTarget = false;
+const forceOverride = ref(false);
+// 忙碌显卡部署策略：coexist（同卡混部保留旧模型）vs replace（替换停用旧模型腾显存）
+const busyStrategy = ref<"coexist" | "replace">("replace");
+const confirmReplaceBusy = ref(false);
+const confirmLockedNode = ref(false);
+const advancedOpen = ref(false);
+const deploying = ref(false);
+const deployError = ref("");
+const deployResult = ref<RecipeDeploymentOut | null>(null);
+const formParams = reactive<Record<string, unknown>>({});
+
+// 确认弹窗可能跨过另一个标签页的重签或停服。只跟随同一次部署的列表快照。
+watch(() => props.activeDeployments, (active, previous) => {
+  const result = deployResult.value;
+  if (!result) return;
+  const matches = (dep: RecipeDeploymentOut) => dep.id === result.id && dep.mode === result.mode;
+  const latest = active.find(matches);
+  if (latest) deployResult.value = latest;
+  else if (previous.some(matches)) deployResult.value = { ...result, gateway_access: undefined };
+});
+
+const activeModelByNode = computed(() => {
+  const map = new Map<string, string[]>();
+  for (const dep of props.activeDeployments) {
+    const st = (dep.status || "").toLowerCase();
+    if (st !== "stopped" && st !== "failed") {
+      const list = map.get(dep.node_id) || [];
+      list.push(dep.model_name || dep.recipe_name);
+      map.set(dep.node_id, list);
+    }
+  }
+  const summary = new Map<string, string>();
+  for (const [nodeId, list] of map.entries()) {
+    summary.set(nodeId, list.length > 1 ? `${list.length} 个模型（${list.join(" + ")}）` : list[0]);
+  }
+  return summary;
+});
+
+const extractedParams = computed<ExtractedParam[]>(() => {
+  const raw = props.recipe?.extracted_params;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item) => ({
+      key: String(item.key || ""),
+      label: typeof item.label === "string" ? item.label : undefined,
+      type: typeof item.type === "string" ? item.type : undefined,
+      default: item.default,
+      options: Array.isArray(item.options) ? item.options.map(String) : undefined
+    }))
+    .filter((p) => Boolean(p.key));
+});
+
+const quantParam = computed(() => extractedParams.value.find((p) => /quant/i.test(p.key)) ?? null);
+const contextParam = computed(
+  () => extractedParams.value.find((p) => /context|max_model_len|ctx/i.test(p.key)) ?? null
+);
+const otherParams = computed(() =>
+  extractedParams.value.filter(
+    (p) => p.key !== quantParam.value?.key && p.key !== contextParam.value?.key
+  )
+);
+
+const estimateRequest = computed(() => {
+  const recipe = props.recipe;
+  if (!props.open || !recipe || deployResult.value) return null;
+  return {
+    recipe_id: recipe.id,
+    model_id: String(formParams.model_id || formParams.model_name || "").trim() || undefined,
+    quantization: quantParam.value ? String(formParams[quantParam.value.key] || "") || undefined : undefined,
+    context_length: contextParam.value ? Number(formParams[contextParam.value.key]) || undefined : undefined,
+    include_node_capacity: true
+  };
+});
+const { result: estimate, loading, error: estimateError, retry } = useVramMatrix(estimateRequest);
+function budgetFor(node?: PoolNodeOut | null) {
+  return nodeBudget(estimate.value, node?.gpu_type, estimateRequest.value?.quantization);
+}
+const dynamicVramGb = computed(() => budgetFor(chosenNode.value).required);
+const capacityById = computed(() => new Map((estimate.value?.node_capacities ?? []).map(c => [c.node_id, c])));
+
+function fitsWithExisting(nodeId: string): boolean {
+  const cap = capacityById.value.get(nodeId);
+  const budget = budgetFor(props.nodes.find(n => n.id === nodeId));
+  return Boolean(!budget.block && cap && cap.total_vram_gb > 0 &&
+    cap.occupied_vram_gb + budget.required <= cap.total_vram_gb * VRAM_SAFE_FRACTION);
+}
+
+function needsOccupancyCheck(node: PoolNodeOut) {
+  return isDiscoveredCloud(node) && !capacityById.value.get(node.id)?.active_deployments &&
+    !activeModelByNode.value.has(node.id);
+}
+
+const onlineNodes = computed(() => props.nodes.filter(n => n.status === "running" || n.status === "warm")
+  .sort((a, b) => {
+    const locked = Number(isExclusivelyLocked(a)) - Number(isExclusivelyLocked(b));
+    if (locked) return locked;
+    const incompatible = Number(Boolean(budgetFor(a).block)) - Number(Boolean(budgetFor(b).block));
+    if (incompatible) return incompatible;
+    const unknown = Number(needsOccupancyCheck(a)) - Number(needsOccupancyCheck(b));
+    if (unknown) return unknown;
+    const fit = Number(fitsWithExisting(b.id)) - Number(fitsWithExisting(a.id));
+    const busy = Number(Boolean(capacityById.value.get(a.id)?.active_deployments)) -
+      Number(Boolean(capacityById.value.get(b.id)?.active_deployments));
+    return fit || busy || b.vram_total_gb - a.vram_total_gb;
+  }));
+
+const chosenNode = computed(() => onlineNodes.value.find(n => n.id === selectedNodeId.value) ?? null);
+const capacity = computed(() => chosenNode.value && capacityById.value.get(chosenNode.value.id));
+const chosenNodeBusyModel = computed(() =>
+  capacity.value?.active_deployments ? activeModelByNode.value.get(selectedNodeId.value) || `${capacity.value.active_deployments} 个已有部署` : ""
+);
+const idleFitNode = computed(() => onlineNodes.value.find(n => !isExclusivelyLocked(n) &&
+  !capacityById.value.get(n.id)?.active_deployments && !activeModelByNode.value.has(n.id) &&
+  !needsOccupancyCheck(n) && fitsWithExisting(n.id)
+));
+const canCoexistOnBusyNode = computed(() => fitsWithExisting(selectedNodeId.value));
+const effectiveOccupiedGb = computed(() => chosenNodeBusyModel.value && busyStrategy.value === "replace"
+  ? capacity.value?.replace_occupied_vram_gb ?? 0 : capacity.value?.occupied_vram_gb ?? 0);
+const effectiveTotalNeededGb = computed(() => effectiveOccupiedGb.value + dynamicVramGb.value);
+
+const vramSegments = computed(() => {
+  const total = capacity.value?.total_vram_gb || 1;
+  const existingPct = Math.min(100, (effectiveOccupiedGb.value / total) * 100);
+  const newPct = Math.min(Math.max(0, 100 - existingPct), (dynamicVramGb.value / total) * 100);
+  return { total, existingPct, newPct, totalPct: Math.min(100, existingPct + newPct) };
+});
+
+const hardwareBlocked = computed(() => chosenNode.value && budgetFor(chosenNode.value).block);
+const vramStatus = computed(() => {
+  if (!capacity.value || capacity.value.total_vram_gb <= 0) return null;
+  if (hardwareBlocked.value) return { level: "blocked" as const, text: hardwareBlocked.value };
+  const total = capacity.value.total_vram_gb;
+  const req = effectiveTotalNeededGb.value;
+  const ratio = req / total;
+  const modeNote = effectiveOccupiedGb.value > 0
+    ? `共需约 ${req.toFixed(2)} GB（已有占用 ${effectiveOccupiedGb.value.toFixed(2)} GB + 本模型 ${dynamicVramGb.value} GB）`
+    : `当前配置需约 ${dynamicVramGb.value} GB`;
+  if (req > total * VRAM_SAFE_FRACTION) {
+    return {
+      level: "blocked" as const,
+      text: `显存超出安全红线：${modeNote}，所选显卡 ${total.toFixed(2)} GB（安全线 ${(total * VRAM_SAFE_FRACTION).toFixed(2)} GB）`
+    };
+  }
+  if (chosenNode.value && needsOccupancyCheck(chosenNode.value)) {
+    return {
+      level: "tight" as const,
+      text: `请先核实原面板上的模型和实际显存占用。当前配置预计需要 ${dynamicVramGb.value} GB，其他面板的占用可能未计入。`
+    };
+  }
+  if (ratio > 0.78) {
+    return {
+      level: "tight" as const,
+      text: `显存紧凑可用：${modeNote} / 共 ${total.toFixed(2)} GB（余 ${(total - req).toFixed(1)} GB）`
+    };
+  }
+  return {
+    level: "safe" as const,
+    text: `显存绿灯通过：${modeNote}，距安全线还有 ${(total * VRAM_SAFE_FRACTION - req).toFixed(1)} GB`
+  };
+});
+
+const blockedByVram = computed(() => Boolean(hardwareBlocked.value) || vramStatus.value?.level === "blocked" && !forceOverride.value);
+// 手动选择被独占认领的显卡时，后端按显式指定放行，需管理员确认会与独占作业争抢显存。
+const chosenNodeLocked = computed(() => isExclusivelyLocked(chosenNode.value));
+const needsLockedConfirm = computed(() => chosenNodeLocked.value && !confirmLockedNode.value);
+const needsReplaceConfirm = computed(
+  () => Boolean(chosenNodeBusyModel.value) && busyStrategy.value === "replace" && !confirmReplaceBusy.value
+);
+
+let strategyInitializedNodeId = "";
+
+watch([selectedNodeId, estimate], ([nodeId], prev) => {
+  const prevNodeId = prev?.[0] ?? "";
+  forceOverride.value = false;
+  if (nodeId !== prevNodeId) {
+    deployError.value = "";
+    strategyInitializedNodeId = "";
+    confirmReplaceBusy.value = false;
+  }
+  if (!capacity.value) return;
+  if (strategyInitializedNodeId !== nodeId) {
+    strategyInitializedNodeId = nodeId;
+    busyStrategy.value = canCoexistOnBusyNode.value ? "coexist" : "replace";
+  } else if (busyStrategy.value === "coexist" && !canCoexistOnBusyNode.value) {
+    // 仅在同卡重算后原「同卡混部」策略超出显存红线变得不可行时切换为替换，绝不静默覆盖用户已选定的替换策略。
+    busyStrategy.value = "replace";
+    confirmReplaceBusy.value = false;
+  }
+});
+
+function chooseNode(id: string) {
+  hasExplicitTarget = true;
+  mustReselectNode.value = false;
+  if (id !== selectedNodeId.value) confirmLockedNode.value = false;
+  selectedNodeId.value = id;
+}
+
+watch([onlineNodes, estimate], ([nodes, budget], [previousNodes]) => {
+  if (!props.open || deployResult.value || chosenNode.value) return;
+  if (hasExplicitTarget) {
+    const id = selectedNodeId.value;
+    if (id && (props.nodes.length || previousNodes.some(n => n.id === id) || (budget && !capacityById.value.has(id)))) {
+      selectedNodeId.value = "";
+      mustReselectNode.value = true;
+    }
+    return;
+  }
+  if (budget) selectedNodeId.value = (idleFitNode.value || pickDefaultDeployNode(nodes, n => !needsOccupancyCheck(n) && !budgetFor(n).block))?.id || "";
+});
+
+watch(
+  () => [props.open, props.recipe?.id] as const,
+  ([isOpen]) => {
+    if (!isOpen || !props.recipe) return;
+    deployResult.value = null;
+    deployError.value = "";
+    forceOverride.value = false;
+    confirmReplaceBusy.value = false;
+    confirmLockedNode.value = false;
+    advancedOpen.value = false;
+    for (const k of Object.keys(formParams)) delete formParams[k];
+    for (const p of extractedParams.value) {
+      if (p.type === "boolean") {
+        formParams[p.key] = p.default === true || p.default === "true" || p.default === "1";
+      } else if (p.default !== undefined && p.default !== null) {
+        formParams[p.key] = p.default;
+      }
+    }
+    selectedNodeId.value = props.preferredNodeId || "";
+    hasExplicitTarget = Boolean(selectedNodeId.value);
+    mustReselectNode.value = false;
+    strategyInitializedNodeId = "";
+  },
+  { immediate: true }
+);
+
+// 和服务端 resolveModelName 保持一致，允许在高级参数中修改实际模型标识。
+const fixedModelName = computed(() => {
+  const recipe = props.recipe;
+  if (!props.open || !recipe || deployResult.value) return "";
+  return [formParams.model_id, formParams.model_name, recipe.workflow_json?.model_id, recipe.model_repo, recipe.id]
+    .map(value => String(value ?? "").trim()).find(Boolean) || "";
+});
+const fixedMode = computed(() => chosenNode.value?.mode || onlineNodes.value[0]?.mode);
+const fixedState = ref<"loading" | "error" | "fixed" | "independent">("loading");
+const fixedUnavailable = ref("");
+const fixedRetry = ref(0);
+const requestFixedKey = ref(false);
+const confirmShare = ref(false);
+const needsShareConfirm = computed(() => requestFixedKey.value && !confirmShare.value);
+const blockedByKey = computed(() => fixedState.value === "loading" || fixedState.value === "error" ||
+  !!fixedUnavailable.value || needsShareConfirm.value);
+
+watch([fixedModelName, fixedMode, fixedRetry], ([model, mode], previous, onCleanup) => {
+  requestFixedKey.value = false;
+  confirmShare.value = false;
+  fixedState.value = "loading";
+  fixedUnavailable.value = "";
+  if (!model || !mode) return;
+  const controller = new AbortController();
+  const timer = setTimeout(async () => {
+    try {
+      const params = new URLSearchParams({ model_name: model });
+      const result = await apiFetch<components["schemas"]["KeyState"]>(`/api/recipes/fixed-key?${params}`, {
+        signal: controller.signal, timeoutMs: 8000
+      });
+      if (controller.signal.aborted) return;
+      fixedUnavailable.value = result?.unavailable_reason || "";
+      fixedState.value = typeof result?.enabled !== "boolean" ? "error" : result.enabled ? "fixed" : "independent";
+    } catch {
+      if (!controller.signal.aborted) fixedState.value = "error";
+    }
+  }, previous?.[0] && previous[0] !== model ? 200 : 0);
+  onCleanup(() => { clearTimeout(timer); controller.abort(); });
+}, { immediate: true });
+
+const chosenNodeIsSsh = computed(() => isSshNode(chosenNode.value));
+const chosenNodeEndpoint = computed(() => formatSshEndpoint(chosenNode.value, ui.privacyMask));
+const chosenNodeDiskBudget = computed(() =>
+  evaluateDiskBudget(props.recipe?.estimated_disk_gb || 0, chosenNode.value)
+);
+
+function formatNodeOption(n: PoolNodeOut): string {
+  const srcTag = nodeSourcePrefix(n);
+  const cap = capacityById.value.get(n.id);
+  const busy = activeModelByNode.value.get(n.id);
+  const statusTag = isExclusivelyLocked(n) ? "[已独占]" : needsOccupancyCheck(n) ? "[占用待核实]"
+    : !cap ? "" : cap.active_deployments || busy ? `[忙·${busy?.slice(0, 12) || `${cap.active_deployments} 个部署`}]` : "[空闲]";
+  return `${srcTag}${statusTag} ${formatNodeLabel(n, ui.privacyMask)} (${(cap?.total_vram_gb ?? n.vram_total_gb).toFixed(1)} GB)`;
+}
+
+async function handleSubmit(): Promise<void> {
+  if (!props.recipe || !chosenNode.value || deploying.value || !vramStatus.value || blockedByVram.value || blockedByKey.value) return;
+  if (needsLockedConfirm.value) {
+    deployError.value = "所选显卡已被独占认领，请先勾选确认或改选其他显卡";
+    return;
+  }
+  if (needsReplaceConfirm.value) {
+    deployError.value = "请先勾选下方替换确认，或切换为「同卡混部」/「改用空闲显卡」";
+    return;
+  }
+  const submittedNode = chosenNode.value;
+  deploying.value = true;
+  deployError.value = "";
+  try {
+    const shouldReplace = Boolean(chosenNodeBusyModel.value && busyStrategy.value === "replace" && confirmReplaceBusy.value);
+    const replaced = shouldReplace ? props.activeDeployments
+      .filter(dep => dep.node_id === submittedNode.id && dep.mode === submittedNode.mode)
+      .map(dep => dep.id) : [];
+    const dep = await apiFetch<RecipeDeploymentOut>("/api/recipes/deploy", {
+      method: "POST",
+      body: {
+        recipe_id: props.recipe.id,
+        node_id: chosenNode.value.id,
+        params: { ...formParams },
+        expected_binding: fixedState.value,
+        ...(requestFixedKey.value && fixedState.value === "independent" ? { fixed_model_key: true } : {}),
+        force_override: forceOverride.value,
+        replace_existing: shouldReplace
+      }
+    });
+    deployResult.value = dep;
+    const notice = dep.gateway_access?.key_notice?.startsWith("已改用该模型的固定密钥") ? "已改用该模型的固定密钥。" : "";
+    ui.notify("success", `模型「${dep.recipe_name}」已下发部署`, `${notice}承载显卡：${formatDeploymentNode(dep, submittedNode, ui.privacyMask)}`);
+    emit("deployed", dep, replaced);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      fixedRetry.value++;
+      confirmReplaceBusy.value = false;
+    }
+    if (submittedNode.id === chosenNode.value?.id) {
+      deployError.value = err instanceof Error ? err.message : "下发模型部署失败";
+    } else {
+      ui.notify("error", "原显卡部署失败，请核对所选显卡后重试");
+    }
+  } finally {
+    deploying.value = false;
+  }
+}
+
+function handleRetryDeploy(): void {
+  deployResult.value = null;
+  deployError.value = "";
+  confirmReplaceBusy.value = false;
+  forceOverride.value = false;
+  strategyInitializedNodeId = "";
+  ui.notify("info", "已返回部署向导，可降低量化档位、勾选替换模式或更换更大显卡后重试");
+}
+
+function goPlayground(): void {
+  const dep = deployResult.value;
+  if (!dep) return;
+  const tab = playgroundModality(dep.gateway_access?.protocol, dep.tuning_protocol, dep.model_name);
+  draftStore.setPlaygroundDraft({
+    model: dep.model_name,
+    modality: toCompatibleDraftModality(tab),
+    deploymentId: dep.id,
+    nodeId: dep.node_id,
+    apiKey: dep.gateway_access?.api_key || undefined,
+    sourceLabel: "部署成功直达"
+  });
+  emit("update:open", false);
+  void router.push({ path: "/playground", query: { tab, model: dep.model_name } });
+}
+
+function goRacer(): void {
+  if (props.recipe && estimate.value) {
+    const targetVram = Math.ceil(dynamicVramGb.value);
+    draftStore.setRacerDraft({
+      gpuTiers:
+        targetVram > 40
+          ? ["G4-Blackwell-96GB", "H100-80GB", "A100-80GB"]
+          : [props.recipe.default_gpu || "G4-Blackwell-96GB"],
+      minVramGb: targetVram,
+      sourceLabel: `模型「${props.recipe.name}」`
+    });
+  }
+  emit("update:open", false);
+  void router.push("/racer");
+}
+</script>
+
+<template>
+  <ModalDialog
+    :open="open"
+    :title="deployResult ? `已下发 · ${deployResult.recipe_name}` : `部署 · ${recipe?.name || ''}`"
+    :subtitle="
+      deployResult
+        ? `承载节点：${formatDeploymentNode(deployResult, chosenNode, ui.privacyMask)}（${nodeSourceShortLabel(chosenNode)}）· 网关三件套已自动签发`
+        : recipe
+        ? `${estimate ? `${describeEstimate(estimate)} ${dynamicVramGb} GB · ` : ''}预计磁盘 ${recipe.estimated_disk_gb} GB · 建议 ${recipe.default_gpu}`
+        : ''
+    "
+    size="lg"
+    :busy="deploying"
+    @update:open="emit('update:open', $event)"
+  >
+    <template #icon>
+      <span class="recipe-dialog-mark" :class="{ success: deployResult }">
+        <CheckCircle2 v-if="deployResult" aria-hidden="true" />
+        <Rocket v-else aria-hidden="true" />
+      </span>
+    </template>
+
+    <DeploySuccessView
+      v-if="deployResult"
+      :deployment="deployResult"
+      :host-node="chosenNode"
+      @close="emit('update:open', false)"
+      @go-deployments="emit('update:open', false); void router.push('/deployments')"
+      @go-playground="goPlayground"
+      @retry-deploy="handleRetryDeploy"
+    />
+
+    <div v-else-if="recipe" class="space-y-4 text-xs">
+      <p v-if="loading" role="status" class="text-nexus-muted">正在核算显存…</p>
+      <div v-else-if="estimateError || (chosenNode && !vramStatus)" role="alert" class="flex items-center gap-2 text-amber-700 dark:text-amber-300">
+        {{ maskDeploymentText(estimateError, ui.privacyMask, chosenNode) || "未获取到该节点的显存容量" }}
+        <button type="button" class="nexus-btn-secondary" @click="retry">重试</button>
+      </div>
+      <div
+        v-if="onlineNodes.length === 0"
+        class="recipe-sheet deployment-empty space-y-3 rounded-xl border border-amber-500/35 bg-amber-500/10 p-4 text-amber-800 dark:text-amber-200"
+      >
+        <div class="flex items-center gap-2 font-semibold">
+          <AlertTriangle class="h-4 w-4 shrink-0" />
+          当前显卡池暂无在线节点
+        </div>
+        <p class="leading-relaxed">请先前往多区域抢卡台获取在线显卡，或在<RouterLink to="/gpu-pool" class="font-medium underline">显卡池</RouterLink>纳管自有显卡服务器。</p>
+        <button type="button" class="nexus-btn-primary" :disabled="!estimate" @click="goRacer">
+          去多区域并发抢卡
+          <ArrowRight class="h-3.5 w-3.5" />
+        </button>
+      </div>
+
+      <div v-else class="recipe-sheet deploy-fields space-y-4">
+        <!-- 忙碌显卡双策略选择卡片：支持大显存卡同卡混部或安全替换旧模型 -->
+        <div
+          v-if="chosenNodeBusyModel"
+          class="space-y-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 text-amber-900 dark:text-amber-200"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold">所选显卡正在运行「{{ chosenNodeBusyModel }}」</span>
+            <button
+              v-if="idleFitNode"
+              type="button"
+              class="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
+              @click="chooseNode(idleFitNode.id); confirmReplaceBusy = false"
+            >
+              改用空闲大卡（{{ (capacityById.get(idleFitNode.id)?.total_vram_gb ?? idleFitNode.vram_total_gb).toFixed(1) }} GB）→
+            </button>
+          </div>
+
+          <div class="strategy-grid grid grid-cols-1 gap-2 sm:grid-cols-2">
+            <button
+              type="button"
+              :disabled="!canCoexistOnBusyNode"
+              :aria-pressed="busyStrategy === 'coexist'"
+              class="flex flex-col gap-0.5 rounded-xl border p-2.5 text-left transition disabled:cursor-not-allowed disabled:opacity-45"
+              :class="
+                busyStrategy === 'coexist'
+                  ? 'border-emerald-500 bg-emerald-500/12 text-emerald-800 dark:text-emerald-200'
+                  : 'border-nexus-border bg-nexus-surface/80 text-nexus-text'
+              "
+              @click="busyStrategy = 'coexist'; confirmReplaceBusy = false"
+            >
+              <span class="inline-flex items-center gap-1.5 font-semibold">
+                <Layers class="h-3.5 w-3.5 text-emerald-500" />
+                同卡混部（保留旧模型）
+              </span>
+              <span class="text-[10px] text-nexus-muted">
+                {{
+                  canCoexistOnBusyNode
+                    ? `合计预估占用在 92% 安全线以内`
+                    : `合并占用超 92% 红线，需选择替换模式`
+                }}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              class="flex flex-col gap-0.5 rounded-xl border p-2.5 text-left transition"
+              :aria-pressed="busyStrategy === 'replace'"
+              :class="
+                busyStrategy === 'replace'
+                  ? 'border-amber-500 bg-amber-500/15 text-amber-900 dark:text-amber-200'
+                  : 'border-nexus-border bg-nexus-surface/80 text-nexus-text'
+              "
+              @click="busyStrategy = 'replace'"
+            >
+              <span class="inline-flex items-center gap-1.5 font-semibold">
+                <RefreshCw class="h-3.5 w-3.5 text-amber-500" />
+                替换旧模型（释放其显存）
+              </span>
+              <span class="text-[10px] text-nexus-muted">停服同卡旧模型，保留固定密钥，吊销独立密钥</span>
+            </button>
+          </div>
+
+          <label v-if="busyStrategy === 'replace'" class="flex cursor-pointer items-center gap-2 pt-0.5">
+            <input v-model="confirmReplaceBusy" type="checkbox" class="h-4 w-4 accent-amber-600" />
+            <span>我已知晓并确认自动停用该卡上的旧模型以腾出显存</span>
+          </label>
+        </div>
+
+        <!-- 显存评估与可视化分段进度条（含 92% 红线刻度） -->
+        <div
+          v-if="vramStatus"
+          class="deploy-budget space-y-2 rounded-xl border px-3.5 py-3"
+          :class="
+            vramStatus.level === 'blocked'
+              ? 'border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+              : vramStatus.level === 'tight'
+              ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+              : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+          "
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <ShieldCheck v-if="vramStatus.level === 'safe'" class="h-4 w-4 shrink-0" />
+              <AlertTriangle v-else class="h-4 w-4 shrink-0" />
+              <span>{{ vramStatus.text }}</span>
+            </div>
+            <button
+              v-if="vramStatus.level === 'blocked'"
+              type="button"
+              class="inline-flex shrink-0 items-center gap-1 rounded-lg bg-rose-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-rose-500"
+              @click="goRacer"
+            >
+              去抢更大显卡 →
+            </button>
+          </div>
+
+          <!-- 分段显存条：原有占用（灰蓝）+ 新模型预估（绿/黄/红）+ 92% 安全线 -->
+          <div class="space-y-1">
+            <div class="deploy-meter relative flex h-2 w-full overflow-hidden rounded-full bg-slate-900/15 dark:bg-slate-950/60">
+              <div
+                v-if="vramSegments.existingPct > 0"
+                class="h-full bg-slate-500/70 transition-all duration-300"
+                :style="{ width: `${vramSegments.existingPct}%` }"
+                title="同卡已有显存占用"
+              />
+              <div
+                class="h-full transition-all duration-300"
+                :class="
+                  vramStatus.level === 'blocked'
+                    ? 'bg-rose-500'
+                    : vramStatus.level === 'tight'
+                    ? 'bg-amber-400'
+                    : 'bg-emerald-500'
+                "
+                :style="{ width: `${vramSegments.newPct}%` }"
+                title="本次部署预估显存"
+              />
+              <span
+                class="pointer-events-none absolute inset-y-0 w-[2px] bg-rose-500"
+                style="left: 92%"
+                title="92% 安全红线"
+              />
+            </div>
+            <div class="flex items-center justify-between font-mono text-[10px] opacity-85">
+              <span>预计占 {{ vramSegments.totalPct.toFixed(0) }}%（{{ effectiveTotalNeededGb.toFixed(2) }} / {{ vramSegments.total.toFixed(2) }} GB）</span>
+              <span>92% 安全红线</span>
+            </div>
+          </div>
+
+          <p v-if="hardwareBlocked" role="alert">请切换模型、精度或显卡。</p>
+          <label v-else-if="vramStatus.level === 'blocked'" class="flex cursor-pointer items-center gap-2 pt-0.5 text-[11px] font-medium">
+            <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
+            <span>我已知晓可能爆显存（显存溢出），强制覆盖安全红线继续部署</span>
+          </label>
+        </div>
+
+        <label class="block space-y-1.5">
+          <span class="font-medium text-nexus-text">目标算力节点（优先锁定显存充裕的空闲显卡）</span>
+          <select :value="selectedNodeId" class="nexus-select w-full truncate bg-nexus-bg"
+            @change="chooseNode(($event.target as HTMLSelectElement).value)">
+            <option v-if="mustReselectNode" disabled value="">原目标显卡已离线，请重新选择</option>
+            <option v-else-if="!selectedNodeId" disabled value="">请选择目标显卡</option>
+            <option v-for="node in onlineNodes" :key="node.id" :value="node.id">{{ formatNodeOption(node) }}</option>
+          </select>
+        </label>
+        <label v-if="chosenNodeLocked" class="flex cursor-pointer items-center gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+          <input v-model="confirmLockedNode" type="checkbox" class="h-4 w-4 accent-amber-600" />
+          <span>该显卡正被智能体或自动化作业独占使用，我确认仍要部署（可能与其争抢显存）</span>
+        </label>
+
+        <!-- 承载节点来源与磁盘预算提示条（自有主机取消 195 GB 云盘红线误判与计费焦虑） -->
+        <div
+          v-if="chosenNode"
+          class="flex flex-col gap-1.5 rounded-xl border px-3 py-2 text-[11px]"
+          :class="
+            chosenNodeDiskBudget.exceeds
+              ? 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
+              : chosenNodeIsSsh
+              ? 'border-indigo-500/30 bg-indigo-500/8 text-nexus-text'
+              : 'border-nexus-border bg-nexus-elevated/70 text-nexus-muted'
+          "
+        >
+          <div class="flex flex-wrap items-center gap-1.5">
+            <span
+              class="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold"
+              :class="nodeSourceBadgeClass(chosenNode)"
+            >
+              <Server v-if="chosenNodeIsSsh" class="h-3 w-3" />
+              {{ nodeSourceShortLabel(chosenNode) }}
+            </span>
+            <span class="font-medium text-nexus-text">{{ nodeBillingHint(chosenNode) }}</span>
+            <span v-if="chosenNodeIsSsh && chosenNodeEndpoint" class="truncate font-mono text-[10px] text-nexus-muted">
+              · {{ chosenNodeEndpoint }}
+            </span>
+          </div>
+          <div class="flex items-start gap-1.5 leading-relaxed">
+            <HardDrive class="mt-0.5 h-3.5 w-3.5 shrink-0" :class="chosenNodeDiskBudget.exceeds ? 'text-rose-500' : 'text-emerald-500'" />
+            <span>{{ chosenNodeDiskBudget.message }}</span>
+          </div>
+        </div>
+
+        <div class="space-y-2 rounded-xl border border-nexus-border bg-nexus-elevated/70 px-3 py-2">
+          <div class="flex flex-wrap items-center gap-x-3">
+            <FixedKeySwitch
+              :checked="fixedState === 'fixed' || requestFixedKey"
+              :disabled="fixedState !== 'independent' || deploying"
+              aria-describedby="fixed-key-hint"
+              @toggle="requestFixedKey = !requestFixedKey; confirmShare = false"
+            />
+            <span class="min-w-0 break-all font-mono text-nexus-muted">{{ fixedModelName }}</span>
+          </div>
+          <p id="fixed-key-hint" aria-live="polite" class="leading-relaxed text-nexus-secondary">
+            <template v-if="fixedState === 'loading'">正在查询固定密钥设置…</template>
+            <template v-else-if="fixedState === 'error'">
+              暂时无法查询密钥设置，请重试后再部署。
+              <button type="button" class="text-nexus-accent underline" @click="fixedRetry++">重新查询</button>
+            </template>
+            <template v-else-if="fixedUnavailable">
+              {{ fixedUnavailable }} 请到「网关试验场」的「密钥」中处理。若当前无部署，可选择「解除固定并停用」，然后重新查询。
+              <button type="button" class="text-nexus-accent underline" @click="fixedRetry++">重新查询</button>
+            </template>
+            <template v-else-if="fixedState === 'fixed'">
+              已开启，本次部署沿用固定密钥。有在线部署时可在「在线模型」管理。全部停服后，请到「网关试验场」的「密钥」中选择「解除固定并停用」。
+            </template>
+            <template v-else>
+              开启后，当前运行模式下，模型标识相同的所有显卡共用一把密钥。停服保留，换卡部署自动沿用。
+            </template>
+          </p>
+          <div v-if="requestFixedKey" class="space-y-1 leading-relaxed text-amber-800 dark:text-amber-200">
+            <p>如已有同模型在线，将沿用最早仍在线的部署密钥。要指定保留哪把密钥，请先到「在线模型」从对应显卡开启。</p>
+            <label class="flex cursor-pointer items-center gap-2">
+              <input v-model="confirmShare" :disabled="deploying" type="checkbox" class="accent-amber-600" />
+              <span>我确认共用密钥，其他在线部署的旧密钥将立即失效。</span>
+            </label>
+          </div>
+        </div>
+
+        <div v-if="quantParam || contextParam" class="inference-options grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label v-if="quantParam" class="block space-y-1.5">
+            <span class="font-medium text-nexus-text">{{ quantParam.label || "模型精度与量化档位" }}</span>
+            <select
+              v-if="quantParam.options && quantParam.options.length > 0"
+              v-model="formParams[quantParam.key]"
+              class="nexus-select bg-nexus-bg"
+            >
+              <option v-for="opt in quantParam.options" :key="opt" :value="opt">{{ formatQuantLabel(opt) }}</option>
+            </select>
+            <input v-else v-model="formParams[quantParam.key]" type="text" class="nexus-input bg-nexus-bg font-mono" />
+          </label>
+
+          <div v-if="contextParam" class="space-y-1.5">
+            <span class="block font-medium text-nexus-text">{{ contextParam.label || "上下文长度窗口" }}</span>
+            <div class="context-choices grid grid-cols-3 gap-1.5 sm:grid-cols-4">
+              <button
+                v-for="ctx in CONTEXT_PRESETS"
+                :key="ctx.value"
+                type="button"
+                :title="`${ctx.label}（${ctx.value.toLocaleString('zh-CN')} 词元 · ${ctx.desc}）`"
+                class="min-h-[36px] rounded-lg border py-1.5 text-center font-mono text-[11px] transition sm:min-h-0"
+                :class="
+                  matchesContextPreset(Number(formParams[contextParam.key]), ctx)
+                    ? 'border-sky-500 bg-sky-500/15 font-semibold text-sky-600 dark:text-sky-400'
+                    : 'border-nexus-border bg-nexus-elevated text-nexus-muted hover:text-nexus-text'
+                "
+                @click="formParams[contextParam.key] = ctx.value"
+              >
+                {{ ctx.label }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="otherParams.length > 0" class="rounded-xl border border-nexus-border bg-nexus-elevated">
+          <button
+            type="button"
+            class="advanced-control flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left font-medium text-nexus-text"
+            :aria-expanded="advancedOpen"
+            @click="advancedOpen = !advancedOpen"
+          >
+            <span class="inline-flex items-center gap-1.5">
+              <SlidersHorizontal class="h-3.5 w-3.5 text-sky-500" />
+              高级运行参数（已预填官方最优值，新手无需修改）
+            </span>
+            <ChevronUp v-if="advancedOpen" class="h-4 w-4 text-nexus-muted" />
+            <ChevronDown v-else class="h-4 w-4 text-nexus-muted" />
+          </button>
+          <div v-if="advancedOpen" class="grid grid-cols-1 gap-3 border-t border-nexus-border p-3.5 sm:grid-cols-2">
+            <div v-for="p in otherParams" :key="p.key" class="block space-y-1">
+              <label
+                v-if="p.type === 'boolean'"
+                class="flex min-h-[38px] cursor-pointer items-center justify-between gap-2 rounded-lg border border-nexus-border bg-nexus-surface px-3 py-1.5"
+              >
+                <span class="text-nexus-text">{{ p.label || p.key }}</span>
+                <span class="inline-flex items-center gap-1.5 text-[11px] text-nexus-muted">
+                  <input
+                    :checked="Boolean(formParams[p.key])"
+                    type="checkbox"
+                    class="h-4 w-4 accent-sky-600"
+                    @change="formParams[p.key] = ($event.target as HTMLInputElement).checked"
+                  />
+                  <span>{{ formParams[p.key] ? "开启" : "关闭" }}</span>
+                </span>
+              </label>
+              <label v-else class="block space-y-1">
+                <span class="text-nexus-muted">{{ p.label || p.key }}</span>
+                <select
+                  v-if="p.options && p.options.length > 0"
+                  v-model="formParams[p.key]"
+                  class="nexus-select bg-nexus-surface py-1.5"
+                >
+                  <option v-for="opt in p.options" :key="opt" :value="opt">{{ opt }}</option>
+                </select>
+                <input
+                  v-else
+                  v-model="formParams[p.key]"
+                  :type="p.type === 'number' || p.type === 'integer' ? 'number' : 'text'"
+                  class="nexus-input bg-nexus-surface py-1.5 font-mono"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="deployError"
+          class="space-y-2 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3 text-rose-700 dark:text-rose-300"
+        >
+          <div>{{ maskDeploymentText(deployError, ui.privacyMask, chosenNode) }}</div>
+          <label v-if="!hardwareBlocked && /显存|磁盘|防爆|上限|force_override/i.test(deployError)" class="flex cursor-pointer items-center gap-2 font-medium">
+            <input v-model="forceOverride" type="checkbox" class="h-4 w-4 accent-rose-600" />
+            <span>我已知晓爆显存或爆盘风险，强制覆盖安全红线部署</span>
+          </label>
+        </div>
+      </div>
+    </div>
+
+    <template v-if="!deployResult" #footer>
+      <button type="button" :disabled="deploying" class="nexus-btn-secondary" @click="emit('update:open', false)">
+        取消
+      </button>
+      <button
+        v-if="onlineNodes.length > 0"
+        type="button"
+        :disabled="deploying || !vramStatus || blockedByVram || needsReplaceConfirm || needsLockedConfirm || blockedByKey"
+        class="inline-flex items-center gap-1.5 rounded-xl px-4 py-2 text-xs font-semibold text-white shadow-sm transition disabled:cursor-not-allowed disabled:opacity-45"
+        :class="chosenNodeBusyModel && busyStrategy === 'replace' ? 'bg-amber-600 hover:bg-amber-500' : 'nexus-btn-primary'"
+        @click="void handleSubmit()"
+      >
+        <Rocket class="h-3.5 w-3.5" />
+        {{
+          deploying
+            ? "正在下发部署..."
+            : mustReselectNode
+            ? "请重新选择目标显卡"
+            : estimate && !chosenNode
+            ? "请选择目标显卡"
+            : !vramStatus
+            ? (loading ? "正在核算显存…" : "等待显存估算")
+            : hardwareBlocked
+            ? "所选显卡与当前精度不兼容"
+            : blockedByVram
+            ? "显存超红线（请换卡或勾选覆盖）"
+            : chosenNodeBusyModel && busyStrategy === "replace"
+            ? "替换旧模型并一键部署"
+            : chosenNodeBusyModel
+            ? "同卡混部并一键部署"
+            : "确认一键部署"
+        }}
+      </button>
+    </template>
+  </ModalDialog>
+</template>

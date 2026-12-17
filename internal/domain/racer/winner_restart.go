@@ -1,0 +1,268 @@
+// 已确认的不限轮数胜卡只恢复入池工作，不能为此重新申请一张卡。
+package racer
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"time"
+
+	"github.com/qli95569/colab-nexus-v2/internal/core"
+	"github.com/qli95569/colab-nexus-v2/internal/infra/colab"
+)
+
+// 只保存身份与已核实规格，连接信息及凭据由恢复时的官方清单提供。
+type pendingWinner struct {
+	WonAt                     time.Time
+	Releasing                 bool `json:",omitempty"`
+	AccountID                 string
+	Claim                     ReviewClaim
+	GPUType                   string
+	VRAMGB, DiskGB, CUPerHour float64
+}
+
+// 在等待同轮回执前保存，避免停机时只留下「已胜出」的日志却找不到实例。
+func (c *continuousRun) pinWinner(w *winnerEntry) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	card := w.res
+	rec := c.record(w.account.id)
+	claim := ReviewClaim{Kind: "legacy", PostIntent: true, ObservedAt: c.svc.nowUTC(), Endpoint: card.ColabEndpoint,
+		Name: card.CLISessionName, NotebookHash: card.NotebookHash, Region: card.AllocatedRegion}
+	if rec.Baseline != nil && rec.Baseline.Kind != "" {
+		claim.Kind = rec.Baseline.Kind
+	}
+	if card.PublicV1Beta {
+		claim.Kind = "public"
+	} else if card.ManagedCLI {
+		claim.Kind = "cli"
+	}
+	if list := AcceleratorPriority([]string{card.GPUType}); len(list) > 0 {
+		claim.Accelerator = list[0]
+	}
+	for _, x := range rec.Claims {
+		if x.Endpoint == claim.Endpoint {
+			claim = x
+			break
+		}
+	}
+	wonAt := c.svc.nowUTC()
+	if c.owned != nil && !c.owned.WonAt.IsZero() {
+		wonAt = c.owned.WonAt
+	}
+	c.owned = &pendingWinner{WonAt: wonAt, AccountID: w.account.id, Claim: claim, GPUType: card.GPUType, VRAMGB: card.VerifiedVRAMGB, DiskGB: card.DiskTotalGB, CUPerHour: card.CUPerHour}
+	return c.saveLocked(c.ctx)
+}
+
+// 入池事务同时移除这张卡的标记，保留同轮其他仍要核对的回执。
+func (c *continuousRun) afterWinnerCommit(delayedWeb map[string]bool) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.owned == nil {
+		return ""
+	}
+	records := make(map[string]*reviewRecord, len(c.records))
+	for id, r := range c.records {
+		records[id] = r
+		priorIsolation, delayed := delayedWeb[id]
+		if id == c.owned.AccountID || delayed {
+			item := *r
+			if id == c.owned.AccountID {
+				item.Claims = slices.DeleteFunc(slices.Clone(r.Claims), func(x ReviewClaim) bool { return x.Endpoint == c.owned.Claim.Endpoint })
+			}
+			if delayed {
+				// 仅在胜卡事务提交时去掉补查中断带来的临时隔离，未闭合线索原样保留。
+				item.Isolated = priorIsolation
+			}
+			records[id] = &item
+		}
+	}
+	raw, _ := json.Marshal(reviewCheckpoint{Accounts: records, Alerts: c.alerts})
+	return string(raw)
+}
+
+// 已核实释放或三次确认消失。写入失败时继续阻止派发，重启后仍可按原端点核对。
+func (c *continuousRun) clearWinner() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	old := c.owned
+	c.owned = nil
+	if err := c.saveLocked(c.ctx); err != nil {
+		c.owned = old
+		return err
+	}
+	return nil
+}
+
+func (p *pendingWinner) card(mode string) *AllocateResult {
+	return &AllocateResult{Mode: mode, AccountID: p.AccountID, ColabEndpoint: p.Claim.Endpoint,
+		CLISessionName: p.Claim.Name, NotebookHash: p.Claim.NotebookHash, AllocatedRegion: p.Claim.Region,
+		PublicV1Beta: p.Claim.Kind == "public", ManagedCLI: p.Claim.Kind == "cli", GPUType: p.GPUType,
+		VRAMTotalGB: p.VRAMGB, VerifiedVRAMGB: p.VRAMGB, DiskTotalGB: p.DiskGB, CUPerHour: p.CUPerHour}
+}
+
+// 停止或升级只阻止新派发。已知胜卡使用独立的收尾上下文，复核只认原账号的那个端点。
+// 第二个结果为 false 表示正在停机或已转交其他执行者，调用方不得代写终态。
+func (c *continuousRun) recoverWinner(alert func(string, string)) (*winnerEntry, bool) {
+	ctx := c.winnerContext()
+	c.mu.Lock()
+	p := c.owned
+	c.mu.Unlock()
+	if p == nil {
+		return nil, false
+	}
+	q := c.request(p.AccountID)
+	// 遗留记录缺基线时只能用官方清单确认消失，不能仅凭同型号认领。
+	if q.Baseline != nil && !q.Baseline.Uncertain {
+		q.Claims = []ReviewClaim{p.Claim}
+	} else {
+		q.Claims = nil
+	}
+	if p.WonAt.IsZero() {
+		// v2.2.42 还未记录补登记起点，为其留一次完整的复核窗口。
+		c.mu.Lock()
+		p.WonAt = c.svc.nowUTC()
+		err := c.saveLocked(ctx)
+		c.mu.Unlock()
+		if err != nil {
+			return nil, false
+		}
+	}
+	missing := 0
+	started := time.Now()
+	for ctx.Err() == nil {
+		if c.recoveryRemaining() <= 0 {
+			return nil, c.finishUnlocated("补登记已达 30 分钟上限")
+		}
+		_, lost, _, err := c.checkWinner(ctx)
+		if lost {
+			return nil, false
+		}
+		var alias string
+		var stopped bool
+		if err == nil {
+			err = c.svc.store.Reader().QueryRowContext(ctx, `SELECT alias,EXISTS(SELECT 1 FROM pool_nodes WHERE mode=? AND source_type='colab' AND account_id=? AND colab_endpoint=? AND status='stopped') FROM accounts WHERE id=?`, c.mode, p.AccountID, p.Claim.Endpoint, p.AccountID).Scan(&alias, &stopped)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, c.finishUnlocated("原账号已删除")
+			}
+			if stopped {
+				c.released(p.AccountID, p.Claim.Endpoint)
+				if c.clearWinner() == nil {
+					alert(p.AccountID, errWinnerStopped.Error())
+					return nil, true
+				}
+				err = errWinnerStopped
+			}
+		}
+		var card *AllocateResult
+		var absent bool
+		if err == nil {
+			if c.provider == nil || c.mode == string(core.ModeSimulation) {
+				card = p.card(c.mode)
+			} else {
+				var snap ReviewSnapshot
+				probe, cancel := context.WithTimeout(ctx, c.recoveryRemaining())
+				snap, err = c.query(probe, q)
+				cancel()
+				if errors.Is(err, colab.ErrCLIIdentityMismatch) {
+					return nil, c.finishUnlocated(changedOwner)
+				}
+				// 桥接层在账号变化时同时返回新身份和错误，不能等待一条无法再归属的旧线索。
+				if q.Baseline != nil && ((q.Baseline.Owner != "" && snap.Owner != "" && snap.Owner != q.Baseline.Owner) || (q.Baseline.Kind != "" && snap.Kind != "" && snap.Kind != q.Baseline.Kind)) {
+					return nil, c.finishUnlocated("原账号身份或申请通道已变更")
+				}
+				if err == nil {
+					visible := slices.Contains(snap.Endpoints, p.Claim.Endpoint)
+					matching := slices.IndexFunc(snap.Owned, func(v *AllocateResult) bool {
+						return v != nil && v.AccountID == p.AccountID && v.ColabEndpoint == p.Claim.Endpoint
+					})
+					// 只核对本次胜卡。其他会话或未决线索不影响这个端点的消失判定。
+					absent = !visible && matching < 0
+					if q.Baseline != nil && !q.Baseline.Uncertain && (q.Baseline.Owner == "" || snap.Owner == q.Baseline.Owner) && snap.Kind == q.Baseline.Kind {
+						if matching >= 0 {
+							item := *snap.Owned[matching]
+							card = &item
+							card.GPUType, card.VerifiedVRAMGB, card.VRAMTotalGB = p.GPUType, p.VRAMGB, p.VRAMGB
+							card.DiskTotalGB, card.CUPerHour = p.DiskGB, p.CUPerHour
+						} else if visible && slices.Contains(snap.Registered, p.Claim.Endpoint) {
+							card = p.card(c.mode)
+						}
+					}
+				}
+			}
+		}
+		if card != nil {
+			return &winnerEntry{account: candidateAccount{id: p.AccountID, alias: alias}, res: card, rechecked: true, checkpointed: true}, true
+		}
+		if absent && time.Since(started) >= 30*time.Second {
+			missing++
+		} else {
+			missing = 0
+		}
+		if missing >= 3 {
+			c.released(p.AccountID, p.Claim.Endpoint)
+			if c.clearWinner() == nil {
+				alert(p.AccountID, "原胜卡端点 "+p.Claim.Endpoint+" 连续三次未出现在官方清单，已结束本次补登记。")
+				return nil, true
+			}
+		}
+		if c.dueAlert("pending-winner") {
+			alert(p.AccountID, "仍在核对已获得的胜卡端点 "+p.Claim.Endpoint+"，暂不释放或重新申请。请核对显卡池与官方会话。")
+		}
+		if !sleepWithCancel(ctx, min(30*time.Second, c.recoveryRemaining())) {
+			break
+		}
+	}
+	return nil, false
+}
+
+// 在获得所有权的同一事务中扣除旧执行者最后活动到此次接管之间的空档。
+// 优雅挂起会清空心跳，改用挂起日志。仲裁和匿名归属线索仍按真实时间过期。
+func resumeRecoveryWindow(raw, beat string, logs []RacerLogEntry, now time.Time) (string, error) {
+	var cp reviewCheckpoint
+	if err := json.Unmarshal([]byte(raw), &cp); err != nil {
+		return "", errors.New("原任务核对记录不可用")
+	}
+	last, _ := core.ParseUTCTimestamp(beat)
+	for _, e := range logs {
+		for _, rawTS := range []string{e.Timestamp, e.LastTimestamp} {
+			if t, ok := core.ParseUTCTimestamp(rawTS); ok && t.After(last) && !t.After(now) {
+				last = t
+			}
+		}
+	}
+	// 心跳与突然退出间可能有一个心跳周期的误差。临界点重启至少留出一次完整复核和入池的预算。
+	shift := func(start time.Time, limit time.Duration) time.Time {
+		if start.IsZero() {
+			return now
+		}
+		elapsed := last.Sub(start)
+		if last.IsZero() {
+			elapsed = now.Sub(start)
+		}
+		return now.Add(-min(max(elapsed, 0), limit-90*time.Second))
+	}
+	changed := false
+	if p := cp.Owned; p != nil {
+		p.WonAt = shift(p.WonAt, winnerRecoveryLimit)
+		p.Releasing = false
+		changed = true
+	}
+	for _, r := range cp.Accounts {
+		if r == nil {
+			continue
+		}
+		for ep, w := range r.A100Wait {
+			w.FirstSeen = shift(w.FirstSeen, 10*time.Minute)
+			r.A100Wait[ep] = w
+			changed = true
+		}
+	}
+	if !changed {
+		return raw, nil
+	}
+	updated, err := json.Marshal(cp)
+	return string(updated), err
+}

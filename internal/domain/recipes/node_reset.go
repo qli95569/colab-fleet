@@ -1,0 +1,214 @@
+package recipes
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/qli95569/colab-nexus-v2/internal/core"
+	"github.com/qli95569/colab-nexus-v2/internal/infra/db"
+	"github.com/qli95569/colab-nexus-v2/internal/runtimes"
+)
+
+// NodeResetRequest 一键重置显卡节点请求。
+type NodeResetRequest struct {
+	ClearCache bool `json:"clear_cache,omitempty" doc:"同时删除已下载的模型权重缓存（下次部署需重新下载）"`
+	Force      bool `json:"force,omitempty" doc:"存在进行中的模型训练任务时是否强制重置（默认 false 拒绝误重置）"`
+}
+
+// NodeResetResponse 一键重置结果。
+type NodeResetResponse struct {
+	OK                  bool     `json:"ok"`
+	NodeID              string   `json:"node_id"`
+	StoppedDeployments  int      `json:"stopped_deployments" doc:"已下线的模型部署数"`
+	KilledProcesses     int      `json:"killed_processes" doc:"已结束的推理相关进程数"`
+	RemainingGPUProcess int      `json:"remaining_gpu_processes" doc:"重置后仍占用显卡的进程数（自有主机上可能有用户自己的任务）"`
+	VRAMUsedGB          *float64 `json:"vram_used_gb,omitempty"`
+	VRAMTotalGB         *float64 `json:"vram_total_gb,omitempty"`
+	ClearedCache        bool     `json:"cleared_cache"`
+	Message             string   `json:"message"`
+	Logs                []string `json:"logs"`
+}
+
+// ResetNode 把显卡节点重置到纯净状态：下线节点上全部模型部署并停用其专属密钥、结束推理进程释放显存、
+// 清理部署脚本与日志，可选删除模型权重缓存。不释放云端运行时，不影响保活与计费。
+func (s *Service) ResetNode(ctx context.Context, nodeID string, req NodeResetRequest, actor string) (NodeResetResponse, error) {
+	cleanID := strings.TrimSpace(nodeID)
+	mode := s.currentMode(ctx)
+	var sourceType, status string
+	err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab'), status FROM pool_nodes WHERE id = ? AND mode = ?`, cleanID, mode).Scan(&sourceType, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NodeResetResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	if status != "running" && status != "warm" {
+		return NodeResetResponse{}, fmt.Errorf("%w: 节点当前为 %s 状态，只有在线节点才能重置", ErrConflict, status)
+	}
+
+	ctx, release, err := s.lockNodeOperation(ctx, mode, cleanID)
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	defer release()
+
+	ctx, unguard, err := s.guardTrainingReservation(ctx, cleanID)
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	defer unguard()
+	// 加锁后复核节点在线态，防止等待锁期间节点已被停机或删除。
+	err = s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(source_type, 'colab'), status FROM pool_nodes WHERE id = ? AND mode = ?`, cleanID, mode).Scan(&sourceType, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NodeResetResponse{}, ErrNotFound
+	}
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	if status != "running" && status != "warm" {
+		return NodeResetResponse{}, fmt.Errorf("%w: 节点当前为 %s 状态，只有在线节点才能重置", ErrConflict, status)
+	}
+
+	// 活跃训练互斥护栏：节点正在训练时默认拒绝误重置，除非调用方显式传入 force=true。
+	if !req.Force && s.hasActiveTraining != nil {
+		active, tErr := s.hasActiveTraining(ctx, cleanID)
+		if tErr != nil {
+			return NodeResetResponse{}, fmt.Errorf("检查节点活跃训练状态失败: %w", tErr)
+		}
+		if active {
+			return NodeResetResponse{}, fmt.Errorf("%w: 节点 %s 当前存在进行中的模型训练任务，已拒绝重置以防中断训练（请先停止训练或显式传入 force=true 确认强制重置）", ErrConflict, cleanID)
+		}
+	}
+
+	deps, err := s.listNodeActiveDeployments(ctx, cleanID, mode)
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	out := NodeResetResponse{NodeID: cleanID, ClearedCache: req.ClearCache, Logs: []string{}}
+
+	if mode == string(core.ModeLive) {
+		if s.executor == nil {
+			return NodeResetResponse{}, fmt.Errorf("实时模式未挂载远端执行器，无法重置节点")
+		}
+		script := runtimes.RenderNodeReset(sourceType != "ssh", req.ClearCache, req.Force)
+		stdout, stderr, code, execErr := s.executor.ExecNodeCommand(ctx, cleanID, script, 90*time.Second)
+		parsed := parseNodeResetOutput(stdout)
+		parsed.Logs = append(parsed.Logs, nonEmptyLines(stderr)...)
+		if execErr != nil || code != 0 || !strings.Contains(stdout, runtimes.NodeResetDoneMarker) {
+			// 进程可能已被部分结束：部署记录仍按"已下线"回写，避免网关继续路由到已死端口。
+			if parsed.KilledProcesses > 0 {
+				if _, writeErr := s.settleGPUChange(ctx, cleanID, mode, deps); writeErr != nil {
+					return NodeResetResponse{}, errors.Join(fmt.Errorf("远端重置未完成（退出码 %d）", code), writeErr)
+				}
+			}
+			return NodeResetResponse{}, fmt.Errorf("远端重置未完成（退出码 %d）：%s %s", code, redactSecrets(fmt.Sprint(execErr)), trimSnippet(stderr, 200))
+		}
+		out.KilledProcesses = parsed.KilledProcesses
+		out.RemainingGPUProcess = parsed.RemainingGPUProcess
+		out.VRAMUsedGB, out.VRAMTotalGB = parsed.VRAMUsedGB, parsed.VRAMTotalGB
+		out.Logs = parsed.Logs
+	} else {
+		out.Logs = append(out.Logs, "离线演练模式：已模拟结束推理进程并清理临时文件")
+	}
+
+	// 远端已确认重置。递增节点代际作废所有在途旧探针，并优先提交停服与密钥回收，不让后续遥测写入失败恢复失效路由。
+	ctx, finish := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer finish()
+	revision, err := s.settleGPUChange(ctx, cleanID, mode, deps)
+	if err != nil {
+		return NodeResetResponse{}, err
+	}
+	// 没有读数时清除重置前的残留占用，不标成实测零值；不猜测仍有进程的外部显存。
+	var resetUsed any = out.VRAMUsedGB
+	if out.VRAMUsedGB == nil && out.RemainingGPUProcess == 0 {
+		resetUsed = 0
+	}
+	err = db.RunWithRetry(ctx, 5, func() error {
+		res, e := s.store.SQL.ExecContext(ctx, `UPDATE pool_nodes SET vram_used_gb = COALESCE(?,vram_used_gb), vram_total_gb=COALESCE(?,vram_total_gb), vram_used_observed = ?,
+                    gpu_util_percent=0,gpu_util_observed=FALSE,gpu_temperature_c=NULL,
+                    updated_at = ? WHERE id = ? AND mode = ? AND gpu_sample_revision=?`, resetUsed, out.VRAMTotalGB, out.VRAMUsedGB != nil, core.UTCNowISO(), cleanID, mode, revision)
+		if e != nil {
+			return e
+		}
+		n, e := res.RowsAffected()
+		if e != nil {
+			return e
+		}
+		if n != 1 {
+			return fmt.Errorf("%w: 节点状态或显卡读数已更新", ErrConflict)
+		}
+		return nil
+	})
+	if err != nil {
+		return NodeResetResponse{}, fmt.Errorf("节点已重置，显存回写失败，请刷新显卡信息：%w", err)
+	}
+	if s.onNodeReset != nil {
+		s.onNodeReset(cleanID)
+	}
+	out.OK = true
+	out.StoppedDeployments = len(deps)
+	out.Message = fmt.Sprintf("已重置节点：下线 %d 个模型部署、结束 %d 个推理进程", out.StoppedDeployments, out.KilledProcesses)
+	if req.ClearCache {
+		out.Message += "，并删除模型权重缓存"
+	}
+	if out.RemainingGPUProcess > 0 {
+		out.Message += fmt.Sprintf("；仍有 %d 个非本站进程占用显卡", out.RemainingGPUProcess)
+	}
+	s.writeAudit(ctx, actor, "pool.node_reset", cleanID, "ok", out.Message)
+	return out, nil
+}
+
+type nodeResetParsed struct {
+	KilledProcesses     int
+	RemainingGPUProcess int
+	VRAMUsedGB          *float64
+	VRAMTotalGB         *float64
+	Logs                []string
+}
+
+func parseNodeResetOutput(stdout string) nodeResetParsed {
+	var p nodeResetParsed
+	for _, raw := range strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case line == "" || line == runtimes.NodeResetDoneMarker:
+		case strings.HasPrefix(line, "__NEXUS_RESET_KILLED__:"):
+			p.KilledProcesses, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_RESET_KILLED__:")))
+		case strings.HasPrefix(line, "__NEXUS_RESET_REMAINING__:"):
+			p.RemainingGPUProcess, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "__NEXUS_RESET_REMAINING__:")))
+		case strings.HasPrefix(line, "__NEXUS_RESET_GPU__:"):
+			parts := strings.Split(strings.TrimPrefix(line, "__NEXUS_RESET_GPU__:"), ",")
+			if len(parts) >= 2 {
+				if used, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil && used >= 0 && used < 1<<40 {
+					v := float64(int(used/1024*10+0.5)) / 10
+					p.VRAMUsedGB = &v
+				}
+				if tot, err := strconv.ParseFloat(strings.TrimSpace(parts[1]), 64); err == nil && tot > 0 && tot < 1<<40 {
+					v := float64(int(tot/1024*10+0.5)) / 10
+					p.VRAMTotalGB = &v
+				}
+			}
+		case strings.HasPrefix(line, "__NEXUS_"):
+		default:
+			if len(p.Logs) < 30 {
+				p.Logs = append(p.Logs, redactSecrets(line))
+			}
+		}
+	}
+	return p
+}
+
+func nonEmptyLines(s string) []string {
+	out := []string{}
+	for _, l := range strings.Split(s, "\n") {
+		if t := strings.TrimSpace(redactSecrets(l)); t != "" && len(out) < 10 {
+			out = append(out, t)
+		}
+	}
+	return out
+}

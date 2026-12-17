@@ -1,0 +1,19 @@
+# 强制全仓库文本文件统一使用 LF 换行符，杜绝跨平台脚本执行异常
+* text=auto eol=lf
+*.go text eol=lf
+*.sql text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.ts text eol=lf
+*.vue text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.ps1 text eol=crlf
+# ZIP 和公开源码直接打包 Git 文件内容；保留 cmd.exe 解析多字节中文所需的 CRLF。
+deploy/windows/start*.cmd -text whitespace=cr-at-eol
+*.png binary
+*.jpg binary
+*.ico binary
+*.woff2 binary

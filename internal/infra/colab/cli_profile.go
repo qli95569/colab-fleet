@@ -1,0 +1,134 @@
+package colab
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// CLIProfile runs the unmodified upstream CLI with the operator-selected binary and private home.
+type CLIProfile struct {
+	bin, home, webADC string
+	directOnly        bool
+	// 首次身份核验固定本对象的账号。缓存复用期间若登录身份变化，禁止按空清单重试。
+	initialIdentity atomic.Pointer[string]
+	// proxyMu 保护 defaultProxy：同一 profile 会被 60 秒缓存共享给并发的多区域探测、扫描与释放调用。
+	proxyMu         sync.RWMutex
+	defaultProxy    string
+	defaultProxyErr error
+}
+
+func (p *CLIProfile) defaultProxyConfig() (string, error) {
+	p.proxyMu.RLock()
+	defer p.proxyMu.RUnlock()
+	return p.defaultProxy, p.defaultProxyErr
+}
+
+func (p *CLIProfile) currentDefaultProxy() string {
+	p.proxyMu.RLock()
+	defer p.proxyMu.RUnlock()
+	return p.defaultProxy
+}
+
+func (p *CLIProfile) UsesWebADC() bool { return p.webADC != "" }
+
+// SetDefaultProxy 配置原生命令行默认出口代理（当未传入单次多区域代理桥时生效）。
+// 复用 sanitizeCLIProxyURL 严格校验协议、主机名非空与云元数据黑名单；空串清空配置，非法值保留旧记录供诊断，阻止新建与复用默认隧道。
+func (p *CLIProfile) SetDefaultProxy(proxyURL string) error {
+	if p == nil {
+		return errors.New("未初始化命令行环境")
+	}
+	validated, err := ValidateCLIProxy(proxyURL)
+	p.proxyMu.Lock()
+	defer p.proxyMu.Unlock()
+	p.defaultProxyErr = err
+	if err == nil {
+		p.defaultProxy = validated
+	}
+	return err
+}
+
+// ValidateCLIProxy 在读取默认出口和构造命令时统一检查配置。
+func ValidateCLIProxy(raw string) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	_, clean, _, err := parseAndValidateOutboundProxyURL(raw)
+	return clean, err
+}
+
+var (
+	cliName            = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$`)
+	cliPrunedSessions  = regexp.MustCompile(`^\[colab\] Pruned [1-9][0-9]* stale local session\(s\)\.$`)
+	cliSessionLine     = regexp.MustCompile(`^\[([^\]]+)\]\s+([A-Za-z0-9][A-Za-z0-9_.-]{0,255})\s+\|\s+Hardware:\s*([^|]+?)\s+\|\s+Shape:\s*[^|]+\s+\|\s+Variant:\s*[^|]+$`)
+	cliBalance         = regexp.MustCompile(`(?m)^Current balance:\s*([0-9]+(?:\.[0-9]+)?) compute units[ \t]*$`)
+	cliRate            = regexp.MustCompile(`(?m)^Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr[ \t]*$`)
+	cliCount           = regexp.MustCompile(`(?m)^Active assignments:\s*(\d+)[ \t]*$`)
+	cliAssignHTTPError = regexp.MustCompile(`(?m)^(?:colab_cli\.client\.)?ColabRequestError:\s+Failed to issue request (GET|POST)\s+https://colab\.research\.google\.com/tun/m/assign(?:\?[a-zA-Z0-9%_=&.\s+-]*)?:\s*(?i:(Too\s+Many\s+Requests|Unauthorized|Forbidden))(?:[ \t]*\(|[ \t]*\r?$)`)
+	errCLIReply        = errors.New("官方 Colab CLI 未返回可核对的结果")
+	errCLINotStarted   = errors.New("未能启动官方 Colab CLI 进程")
+	errCLISessionReply = fmt.Errorf("%w：无法确认会话列表，请稍后重试", errCLIReply)
+	errCLIWrongSession = errors.New("该 CLI 环境中的会话名称与目标云端实例不匹配")
+)
+
+func NewCLIProfile(bin, dir string) (*CLIProfile, error) {
+	if bin == "" {
+		var err error
+		bin, err = exec.LookPath("colab")
+		if err != nil {
+			return nil, errors.New("未找到官方 Colab CLI 可执行文件")
+		}
+	}
+	if !filepath.IsAbs(bin) || !filepath.IsAbs(dir) {
+		return nil, errors.New("请指定官方 Colab CLI 和独立账号环境的绝对路径")
+	}
+	executable, err := os.Stat(bin)
+	if err != nil || !executable.Mode().IsRegular() {
+		return nil, errors.New("官方 Colab CLI 可执行文件不可用")
+	}
+	home, err := os.Lstat(dir)
+	if err != nil || !home.IsDir() {
+		return nil, errors.New("账号 CLI 环境目录不可用")
+	}
+	if !privateCLIPath(home) {
+		return nil, errors.New("CLI 账号目录须为私有目录，请设置权限为 0700")
+	}
+	adc, err := cliWebADCPath(dir, home)
+	if err != nil {
+		return nil, err
+	}
+	return &CLIProfile{bin: filepath.Clean(bin), home: filepath.Clean(dir), webADC: adc}, nil
+}
+
+func (p *CLIProfile) lock(ctx context.Context) (func(), error) {
+	f, err := os.OpenFile(filepath.Join(p.home, ".nexus-operation.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, errors.New("无法锁定 Colab CLI 环境")
+	}
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		acquired, err := tryCLIFileLock(f)
+		if err != nil {
+			f.Close()
+			return nil, errors.New("无法锁定 Colab CLI 环境")
+		}
+		if acquired {
+			return func() { f.Close() }, nil
+		}
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}

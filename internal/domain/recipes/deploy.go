@@ -1,0 +1,598 @@
+// 包 recipes 的优先空闲卡选卡、一键部署、部署列表与历史清理逻辑。
+package recipes
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/qli95569/colab-nexus-v2/internal/catalog"
+	"github.com/qli95569/colab-nexus-v2/internal/core"
+	"github.com/qli95569/colab-nexus-v2/internal/domain/deployments"
+	"github.com/qli95569/colab-nexus-v2/internal/infra/bus"
+	"github.com/qli95569/colab-nexus-v2/internal/infra/db"
+	"github.com/qli95569/colab-nexus-v2/internal/runtimes"
+)
+
+var prequantRepoMarkers = []string{
+	"-fp8", "_fp8", ".fp8", "nvfp4", "-awq", "_awq", "-gptq", "_gptq",
+	"-int4", "_int4", "-int8", "_int8", "bnb-4bit", "bnb_4bit", "4bit",
+}
+
+func isNativeFP8Repo(modelID string) bool {
+	return runtimes.IsNativeFP8ModelRepo(modelID)
+}
+
+func isPrequantizedRepo(modelID, defaultQuant string) bool {
+	if isNativeFP8Repo(modelID) {
+		return true
+	}
+	q := strings.ToLower(strings.TrimSpace(defaultQuant))
+	switch q {
+	case "fp8", "awq", "gptq", "int4", "int8":
+		low := strings.ToLower(strings.TrimSpace(modelID))
+		for _, mk := range prequantRepoMarkers {
+			if strings.Contains(low, mk) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// 初次部署与原地重载必须采用同一套架构检查。仅动态 FP8 可以转换为兼容量化。
+func adaptT4Precision(gpuType string, rec RecipeOut, params map[string]any, force bool) (string, error) {
+	if !strings.Contains(strings.ToUpper(gpuType), "T4") || ResolveAdapter(rec).EngineKind() != string(catalog.EngineVLLM) {
+		return "", nil
+	}
+	if isNativeFP8Repo(resolveModelName(rec, params)) && !force {
+		return "", fmt.Errorf("%w: 显卡架构不兼容拦截：目标显卡为入门 T4（16GB，Turing sm_75），硬件不支持原生 FP8 模型「%s」；建议改选 GGUF 量化模型或换用 L4/A100/G4 显卡", ErrBadRequest, rec.Name)
+	}
+	if strings.EqualFold(extractStringParam(params, rec.WorkflowJSON, "quantization", rec.DefaultQuant), "fp8") {
+		params["quantization"] = "bitsandbytes"
+		return fmt.Sprintf("[%s] 显卡兼容自动适配：T4 不支持 FP8，已降级为 bitsandbytes 4-bit 量化 + float16", core.UTCNowISO()), nil
+	}
+	return "", nil
+}
+
+type activeNodeDeployment struct {
+	ID   string
+	Port int
+}
+
+func (s *Service) listNodeActiveDeployments(ctx context.Context, nodeID, mode string) ([]activeNodeDeployment, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `
+SELECT id, params_json, gateway_protocol, access_url
+FROM recipe_deployments
+WHERE node_id = ? AND mode = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, nodeID, mode)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]activeNodeDeployment, 0)
+	for rows.Next() {
+		var item activeNodeDeployment
+		var rawParams, protocol string
+		var access sql.NullString
+		if scanErr := rows.Scan(&item.ID, &rawParams, &protocol, &access); scanErr != nil {
+			_ = rows.Close()
+			return nil, scanErr
+		}
+		var params map[string]any
+		_ = json.Unmarshal([]byte(rawParams), &params)
+		item.Port = resolveDeploymentPort(params, nil, access.String, protocol)
+		out = append(out, item)
+	}
+	rowsErr := rows.Err()
+	_ = rows.Close()
+	return out, rowsErr
+}
+
+func stopReplacedInTx(ctx context.Context, tx *sql.Tx, deps []activeNodeDeployment) error {
+	targets := make([]deployments.StopTarget, len(deps))
+	for i, d := range deps {
+		targets[i].ID = d.ID
+	}
+	_, err := deployments.StopActiveInTx(ctx, tx, targets)
+	return err
+}
+
+// 多个页面同时首次启用时复用已固定的密钥。若确认后被取消，旧请求不能重新开启。
+func checkDeployBinding(expected string, want, fixed bool) error {
+	if expected == "independent" && want && fixed {
+		return nil
+	}
+	return checkExpectedBinding(expected, fixed)
+}
+
+// DeployRecipe 按「空闲卡绝对优先」自动或按指定节点一键部署模型，签发专属网关密钥并返回接入三件套。
+func (s *Service) DeployRecipe(ctx context.Context, req RecipeDeployRequest, publicOrigin, actor string) (RecipeDeploymentOut, error) {
+	rec, err := s.GetRecipe(ctx, req.RecipeID)
+	if err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	mode := s.currentMode(ctx)
+	mergedParams := mergeRecipeParams(rec, req.Params)
+	protocol, scopes := resolveProtocolAndScopes(rec)
+	if err := validatePorts(mergedParams); err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	port := extractPort(mergedParams, rec.WorkflowJSON, defaultPortForProtocol(protocol))
+	mergedParams["port"] = port
+
+	ctx, release, plan, err := s.reserveDeploymentNode(ctx, req, rec, mergedParams, mode, port)
+	if err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	defer release()
+	node := plan.node
+	mergedParams = plan.params
+	requiredVRAMGB := plan.requiredVRAMGB
+	if !rec.Builtin {
+		releaseRecipe, err := s.lockCustomRecipe(ctx, rec.ID)
+		if err != nil {
+			return RecipeDeploymentOut{}, err
+		}
+		defer releaseRecipe()
+		if err := s.checkDeploymentRecipe(ctx, nil, rec.ID); err != nil {
+			return RecipeDeploymentOut{}, err
+		}
+	}
+
+	modelName := resolveModelName(rec, mergedParams)
+	now := s.nowISO()
+	logs := []string{
+		fmt.Sprintf("[%s] 选定目标显卡：%s（%s，总显存 %.1f GB，动态预估显存 %.2f GB，当前活跃部署 %d 个）", now, node.Name, node.GPUType, node.VRAMTotalGB, requiredVRAMGB, node.ActiveDepCount),
+		fmt.Sprintf("[%s] 引擎适配器：%s，端口：%d，协议：%s", now, ResolveAdapter(rec).EngineKind(), port, protocol),
+	}
+	if plan.precisionNote != "" {
+		logs = append(logs, plan.precisionNote)
+	}
+
+	var replacedDeps []activeNodeDeployment
+	if req.ReplaceExisting {
+		replacedDeps, err = s.listNodeActiveDeployments(ctx, node.ID, mode)
+		if err != nil {
+			return RecipeDeploymentOut{}, fmt.Errorf("查询待替换活跃部署失败: %w", err)
+		}
+	}
+
+	hfEndpoint, hfToken := resolveHFEnvFromOS()
+	started, err := s.cloudStartForDeployment(ctx, node.ID, mode)
+	if err != nil {
+		return RecipeDeploymentOut{}, fmt.Errorf("核对开卡时间失败: %w", err)
+	}
+	script, err := RenderDeployScriptWithEnv(rec, mergedParams, hfEndpoint, hfToken, started)
+	if err != nil {
+		return RecipeDeploymentOut{}, fmt.Errorf("%w: 渲染部署脚本失败: %v", ErrBadRequest, err)
+	}
+
+	baseURL, endpointURL := s.buildGatewayURLs(publicOrigin, protocol)
+
+	// 密钥生成和加密必须早于旧服务的清理。
+	replacedIDs := make([]string, len(replacedDeps))
+	for i, d := range replacedDeps {
+		replacedIDs[i] = d.ID
+	}
+	initialFixedVersion, err := s.checkModelKey(ctx, mode, modelName, protocol, req.FixedModelKey, req.ExpectedBinding, replacedIDs)
+	if err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	candidate, rawKey, err := s.newModelCredential()
+	if err != nil {
+		return RecipeDeploymentOut{}, err
+	}
+	var issued *string
+	depID := "dep-" + strings.ReplaceAll(uuid.NewString(), "-", "")[:10]
+
+	status := "running"
+	if mode == string(core.ModeLive) {
+		if s.executor == nil {
+			return RecipeDeploymentOut{}, fmt.Errorf("实时云端模式未挂载远端执行器，无法下发部署脚本")
+		}
+		if len(replacedDeps) > 0 {
+			cleanedPorts := map[int]bool{}
+			for _, oldDep := range replacedDeps {
+				if oldDep.Port > 0 && !cleanedPorts[oldDep.Port] {
+					if cleanErr := s.cleanDeploymentPort(ctx, node.ID, oldDep.Port); cleanErr != nil {
+						if len(cleanedPorts) > 0 {
+							// 同一端口可能有多条历史部署，按已确认清理的端口回写。
+							stopped := slices.DeleteFunc(replacedDeps, func(dep activeNodeDeployment) bool {
+								return !cleanedPorts[dep.Port]
+							})
+							if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, stopped); writeErr != nil {
+								return RecipeDeploymentOut{}, errors.Join(cleanErr, writeErr)
+							}
+						}
+						return RecipeDeploymentOut{}, fmt.Errorf("替换部署前清理旧端口 %d 进程失败: %w", oldDep.Port, cleanErr)
+					}
+					cleanedPorts[oldDep.Port] = true
+				}
+			}
+			logs = append(logs, fmt.Sprintf("[%s] 替换模式已先清理目标节点 %d 个旧活跃部署进程释放显存", core.UTCNowISO(), len(replacedDeps)))
+		}
+		stdout, stderr, exitCode, execErr := s.executor.ExecNodeCommand(ctx, node.ID, script, 180*time.Second)
+		if execErr != nil || exitCode != 0 {
+			// 旧部署进程已在上面被清理，须先回写停服避免网关继续路由到已死端口，也避免同端口 checkNodePort 误拦自身旧部署。
+			var writeErr error
+			if len(replacedDeps) > 0 {
+				_, writeErr = s.settleGPUChange(ctx, node.ID, mode, replacedDeps)
+			}
+			// 脚本可能在启动进程后才报错或失联。持有节点锁，独立核实端口仍无活跃部署再回收。
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+			defer cancel()
+			var cleanupErr error
+			orphanCleaned := false
+			if checkErr := s.checkNodePort(cleanCtx, node.ID, mode, "", port); checkErr != nil {
+				cleanupErr = fmt.Errorf("未回收端口 %d，请核对占用情况: %w", port, checkErr)
+			} else if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
+				cleanupErr = fmt.Errorf("下发失败后未能回收进程: %w", cleanErr)
+			} else {
+				orphanCleaned = true
+			}
+			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
+			if orphanCleaned || (len(replacedDeps) == 0 && strings.Contains(stdout, runtimes.PortGuardDoneMarker)) {
+				if _, postErr := s.settleGPUChange(cleanCtx, node.ID, mode, nil); postErr != nil {
+					writeErr = errors.Join(writeErr, postErr)
+				}
+			}
+			launchErr := describeLaunchFailure(port, exitCode, stderr, execErr, writeErr != nil || cleanupErr != nil)
+			return RecipeDeploymentOut{}, errors.Join(launchErr, writeErr, cleanupErr)
+		}
+		// 节点已明确受理启动；即使页面断开，也要在释放节点锁之前登记此次部署及被替换的路由。
+		var finish context.CancelFunc
+		ctx, finish = context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer finish()
+		status = "starting"
+		logs = append(logs, fmt.Sprintf("[%s] 远端启动脚本下发成功，后台正拉取权重并加载显存", core.UTCNowISO()))
+	} else {
+		if len(replacedDeps) > 0 {
+			logs = append(logs, fmt.Sprintf("[%s] 离线演练替换模式已模拟下线目标节点 %d 个旧活跃部署", core.UTCNowISO(), len(replacedDeps)))
+		}
+		logs = append(logs, fmt.Sprintf("[%s] 离线演练模式已验证完整启动脚本（%d 字节），节点就绪", core.UTCNowISO(), len(script)))
+	}
+
+	paramsBytes, _ := json.Marshal(mergedParams)
+	logsBytes, _ := json.Marshal(logs)
+	scopesBytes, _ := json.Marshal(scopes)
+	// 一键部署签发的专属密钥默认绑定当前部署模型白名单，用户可在密钥页手动放开为空 []
+	allowedModels := make([]string, 0, 1)
+	if cleanModel := strings.TrimSpace(modelName); cleanModel != "" {
+		allowedModels = append(allowedModels, cleanModel)
+	}
+	allowedModelsBytes, _ := json.Marshal(allowedModels)
+	// 仅对话协议默认初始化 thinking_mode="auto"；图像/视频/音频非对话模态保持洁净空对象
+	initTuning := RuntimeTuningConfig{}
+	if protocol == string(catalog.ProtocolChat) {
+		initTuning.ThinkingMode = "auto"
+	}
+	tuningBytes, _ := json.Marshal(initTuning)
+	accessURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+
+	var adoptedFixedKey bool
+	err = db.RunWithRetry(ctx, 5, func() error {
+		tx, txErr := s.store.SQL.BeginTx(ctx, nil)
+		if txErr != nil {
+			return txErr
+		}
+		defer func() { _ = tx.Rollback() }()
+
+		if err := db.LockModelGatewayKeys(ctx, tx, s.store); err != nil {
+			return err
+		}
+		if !rec.Builtin {
+			if err := s.checkDeploymentRecipe(ctx, tx, rec.ID); err != nil {
+				return err
+			}
+		}
+		if _, err := advanceGPURevision(ctx, tx, node.ID, mode); err != nil {
+			return err
+		}
+		// 先下线被替换的旧部署并回收其孤立密钥，再按剩余活跃成员决定固定密钥，
+		// 避免把即将销毁的卡当作首成员，或停用仍在服务的其它卡的密钥。
+		if err := stopReplacedInTx(ctx, tx, replacedDeps); err != nil {
+			return err
+		}
+		k, err := s.readModelKey(ctx, tx, mode, modelName, "")
+		if err != nil {
+			return err
+		}
+		// 下发期间另一张卡可能已开启、更换或重签固定密钥。仅接受当前可用且权限匹配的绑定。
+		adoptedFixedKey = k.id != "" && core.GatewayKeyVersion(k.id, k.hash) != initialFixedVersion
+		if k.id != "" {
+			if err = s.validateModelKey(k, modelName, protocol); err != nil {
+				return err
+			}
+		} else if err := checkDeployBinding(req.ExpectedBinding, req.FixedModelKey, false); err != nil {
+			return err
+		} else if req.FixedModelKey {
+			members, err := s.modelMembers(ctx, tx, mode, modelName)
+			if err != nil {
+				return err
+			}
+			if len(members) > 0 {
+				k, err = s.pinModelKey(ctx, tx, mode, modelName, members, members[0], protocol)
+				if err != nil {
+					return err
+				}
+			}
+		}
+		issued = nil
+		if k.id == "" {
+			fixedMode, fixedModel := "", ""
+			if req.FixedModelKey {
+				fixedMode, fixedModel = mode, modelName
+			}
+			k = candidate
+			if _, execErr := tx.ExecContext(ctx, `
+INSERT INTO gateway_keys (id,name,key_hash,key_prefix,key_encrypted,scopes_json,allowed_models_json,rate_limit_rpm,enabled,created_at,fixed_mode,fixed_model)
+VALUES (?, ?, ?, ?, ?, ?, ?, 120, 1, ?, ?, ?)`,
+				k.id, fmt.Sprintf("模型专属 · %s (%s)", rec.Name, depID), k.hash, k.prefix, k.encrypted, string(scopesBytes), string(allowedModelsBytes), now, fixedMode, fixedModel); execErr != nil {
+				return fmt.Errorf("保存专属网关密钥失败: %w", execErr)
+			}
+			issued = &rawKey
+		}
+		if _, execErr := tx.ExecContext(ctx, `
+INSERT INTO recipe_deployments (
+	id, recipe_id, recipe_name, node_id, node_name, status,
+	params_json, access_url, logs_json, model_name,
+	gateway_base_url, gateway_endpoint_url, gateway_protocol,
+	api_key_id, api_key_prefix, runtime_tuning_json, mode, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			depID, rec.ID, rec.Name, node.ID, node.Name, status,
+			string(paramsBytes), accessURL, string(logsBytes), modelName,
+			baseURL, endpointURL, protocol,
+			k.id, k.prefix, string(tuningBytes), mode, now,
+		); execErr != nil {
+			return fmt.Errorf("保存部署记录失败: %w", execErr)
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		if mode == string(core.ModeLive) {
+			s.bumpNodeEpoch(node.ID)
+			var extraErrs []error
+			if len(replacedDeps) > 0 {
+				if _, writeErr := s.settleGPUChange(ctx, node.ID, mode, replacedDeps); writeErr != nil {
+					extraErrs = append(extraErrs, writeErr)
+				}
+			}
+			// 远端已受理新进程但后续本地写库事务失败：尽力清理目标端口回收远端孤儿进程（仅当该端口无其他活跃部署占用时执行）。
+			cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+			defer cleanCancel()
+			orphanCleaned := false
+			if s.checkNodePort(cleanCtx, node.ID, mode, "", port) == nil {
+				if cleanErr := s.cleanDeploymentPort(cleanCtx, node.ID, port); cleanErr != nil {
+					extraErrs = append(extraErrs, fmt.Errorf("写库失败后回收远端孤儿进程（端口 %d）失败: %w", port, cleanErr))
+					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "failed", fmt.Sprintf("写库失败后清理端口 %d 失败：%v", port, cleanErr))
+				} else {
+					orphanCleaned = true
+					s.writeAudit(cleanCtx, actor, "recipe.deploy_orphan_cleanup", node.ID, "ok", fmt.Sprintf("写库失败后已自动清理节点 %s 端口 %d 孤儿进程", node.ID, port))
+				}
+			}
+			// 必须在端口清理完成后再原子推进显卡版本，作废清理窗口内在途保活心跳采集到的待杀孤儿显存样本。
+			if orphanCleaned || len(replacedDeps) == 0 {
+				if _, writeErr := s.settleGPUChange(cleanCtx, node.ID, mode, nil); writeErr != nil {
+					extraErrs = append(extraErrs, writeErr)
+				}
+			}
+			if errors.Is(err, ErrNotFound) {
+				msg := fmt.Sprintf("节点已受理启动，但配方已被删除，未登记新部署。请到工作台核对节点 %s 的端口 %d", node.ID, port)
+				if orphanCleaned {
+					msg = fmt.Sprintf("节点已受理启动，但配方已被删除，未登记新部署（已自动清理节点 %s 端口 %d 远端孤儿进程）", node.ID, port)
+				}
+				return RecipeDeploymentOut{}, errors.Join(append([]error{fmt.Errorf("%w: %s", ErrConflict, msg)}, extraErrs...)...)
+			}
+			if len(extraErrs) > 0 {
+				return RecipeDeploymentOut{}, errors.Join(append([]error{err}, extraErrs...)...)
+			}
+		}
+		return RecipeDeploymentOut{}, err
+	}
+
+	s.bumpNodeEpoch(node.ID)
+	s.writeAudit(ctx, actor, "recipe.deploy", depID, "ok", fmt.Sprintf("部署模型 %s 至节点 %s（模式 %s，替换旧部署 %d 个）", modelName, node.ID, mode, len(replacedDeps)))
+	out, err := s.getDeploymentOut(ctx, depID, publicOrigin, issued)
+	if err == nil && adoptedFixedKey && out.FixedModelKey && out.GatewayAccess.APIKey != nil {
+		out.GatewayAccess.KeyNotice = "已改用该模型的固定密钥。" + out.GatewayAccess.KeyNotice
+	}
+	return out, err
+}
+
+// markDeploymentAfterFailedReload 在原地重配下发失败后回写部署状态：旧进程确定已被清理时落为 failed，停止网关路由到已死端口，
+// 并停用其专属密钥；不确定时落为 starting 交由巡检探活裁决，密钥保留。
+func (s *Service) markDeploymentAfterFailedReload(ctx context.Context, depID string, oldKilled bool, reason string) error {
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	next := "starting"
+	if oldKilled {
+		next = "failed"
+	}
+	err := db.RunWithRetry(wctx, 5, func() error {
+		tx, err := s.store.SQL.BeginTx(wctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var oldLogs, nodeID, mode, status string
+		readErr := tx.QueryRowContext(wctx, `SELECT COALESCE(logs_json,'[]'),node_id,mode,status FROM recipe_deployments WHERE id = ?`, depID).Scan(&oldLogs, &nodeID, &mode, &status)
+		if errors.Is(readErr, sql.ErrNoRows) || (readErr == nil && !core.IsActiveDeploymentStatus(status)) {
+			return errDeploymentNoLongerActive
+		}
+		if readErr != nil {
+			return readErr
+		}
+		var revErr error
+		if _, err := advanceGPURevision(wctx, tx, nodeID, mode); err != nil {
+			if !errors.Is(err, ErrConflict) {
+				return err
+			}
+			revErr = err
+		}
+		if revErr != nil {
+			// 并发节点停机可能在我们读取与锁节点之间完成了级联停服：重读部署状态，已失活则走温和冲突分支避免误报 500 写库失败。
+			var latestStatus string
+			qErr := tx.QueryRowContext(wctx, `SELECT status FROM recipe_deployments WHERE id = ?`, depID).Scan(&latestStatus)
+			if errors.Is(qErr, sql.ErrNoRows) || (qErr == nil && !core.IsActiveDeploymentStatus(latestStatus)) {
+				return errDeploymentNoLongerActive
+			}
+			if qErr != nil {
+				return qErr
+			}
+			// 节点已离线或移除但部署仍残留活跃态时允许跳过显卡版本推进，继续写回部署终态并回收密钥。
+			var nodeStatus, nodeMode string
+			nErr := tx.QueryRowContext(wctx, `SELECT status, mode FROM pool_nodes WHERE id = ?`, nodeID).Scan(&nodeStatus, &nodeMode)
+			if nErr != nil && !errors.Is(nErr, sql.ErrNoRows) {
+				return nErr
+			}
+			if nErr == nil && (nodeMode != mode || nodeStatus == "running" || nodeStatus == "warm") {
+				return revErr
+			}
+		}
+		var lines []string
+		_ = json.Unmarshal([]byte(oldLogs), &lines)
+		lines = append(lines, fmt.Sprintf("[%s] %s", core.UTCNowISO(), reason))
+		raw, _ := json.Marshal(lines)
+		result, err := tx.ExecContext(wctx, `UPDATE recipe_deployments SET status = ?, logs_json = ? WHERE id = ? AND status IN (`+core.ActiveDeploymentStatusSQLIn+`)`, next, string(raw), depID)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return errDeploymentNoLongerActive
+		}
+		// 失败的部署不能再重配（只接受活跃部署），专属密钥已无用处，同事务停用。
+		if next == "failed" {
+			if err := deployments.DisableEndedKeysInTx(wctx, tx, depID); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	switch {
+	case errors.Is(err, errDeploymentNoLongerActive):
+		reason += "，原部署已不再运行，保留已生效的状态"
+	case err != nil:
+		reason += "，" + errReloadWriteFailed.Error()
+		err = fmt.Errorf("%w: %w", errReloadWriteFailed, err)
+	default:
+		s.resetProbeFailure(depID)
+		reason += "，部署已标记为 " + next
+	}
+	s.writeAudit(wctx, "system", "deployment.reconfigure_failed", depID, "failed", reason)
+	return err
+}
+
+func (s *Service) lockNodeOperation(ctx context.Context, mode, nodeID string) (context.Context, func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	unlock, acquired, err := bus.TryLockRenewing(ctx, s.nodeLocks, "recipes:node:"+mode+":"+nodeID, 5*time.Minute, 10*time.Minute)
+	if err != nil || !acquired {
+		cancel()
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("%w: 节点正在处理另一项部署操作，请稍后重试", ErrConflict)
+	}
+	return ctx, func() { cancel(); unlock() }, nil
+}
+
+func (s *Service) currentMode(ctx context.Context) string {
+	return string(core.ResolveRuntimeMode(ctx, s.store.Reader(), s.settings.Mode))
+}
+
+func mergeRecipeParams(rec RecipeOut, overrides map[string]any) map[string]any {
+	merged := map[string]any{}
+	for _, p := range rec.ExtractedParams {
+		if k := strings.TrimSpace(toString(p["key"])); k != "" {
+			merged[k] = p["default"]
+		}
+	}
+	for k, v := range overrides {
+		if strings.TrimSpace(k) != "" && v != nil {
+			merged[k] = v
+		}
+	}
+	return merged
+}
+
+func defaultPortForProtocol(protocol string) int {
+	switch protocol {
+	case string(catalog.ProtocolImage):
+		return 8188
+	case string(catalog.ProtocolVideo):
+		return 8200
+	case string(catalog.ProtocolAudio), string(catalog.ProtocolAudioSpeech), string(catalog.ProtocolAudioTranscriptions):
+		return 8090
+	default:
+		return 8000
+	}
+}
+
+// trimSnippet 先执行凭据脱敏再按 Unicode 字符（rune）截断，避免截断中文多字节字符或截断后漏出半截凭据。
+func trimSnippet(s string, maxLen int) string {
+	clean := strings.TrimSpace(strings.ReplaceAll(redactSecrets(s), "\r", " "))
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) <= maxLen {
+		return clean
+	}
+	return string(runes[:maxLen]) + "..."
+}
+
+// 自动选卡在锁竞争时跳过忙卡。仅在未下发任何命令前重选，显式指定节点不顺延。
+func (s *Service) reserveDeploymentNode(ctx context.Context, req RecipeDeployRequest, rec RecipeOut, params map[string]any, mode string, port int) (context.Context, func(), nodeSelectionPlan, error) {
+	explicit := req.NodeID != nil && strings.TrimSpace(*req.NodeID) != ""
+	skipped := map[string]bool{}
+	var lastErr error
+	for {
+		plan, err := s.selectTargetNodePlan(ctx, rec, params, req.NodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, skipped)
+		if err != nil {
+			if lastErr != nil && (errors.Is(err, ErrVRAMBlocked) || errors.Is(err, ErrConflict) || errors.Is(err, ErrNoAvailableNode)) {
+				err = lastErr
+			}
+			return nil, nil, nodeSelectionPlan{}, err
+		}
+		nodeID := plan.node.ID
+		locked, release, err := s.lockNodeOperation(ctx, mode, nodeID)
+		if err == nil {
+			var guarded context.Context
+			var unguard func()
+			guarded, unguard, err = s.guardTrainingReservation(locked, nodeID)
+			if err == nil {
+				plan, err = s.selectTargetNodePlan(guarded, rec, params, &nodeID, mode, req.ForceOverride, req.ReplaceExisting, 0, port, nil)
+				if err == nil && !explicit && plan.node.LockHolder != "" {
+					// 锁内复核：自动选中后若节点已被独占认领，换下一张卡。
+					err = fmt.Errorf("%w: 节点 %s 已被独占认领", ErrConflict, plan.node.Name)
+				}
+				if err == nil {
+					return guarded, func() { unguard(); release() }, plan, nil
+				}
+				unguard()
+			}
+			release()
+		}
+		if explicit || !(errors.Is(err, ErrConflict) || errors.Is(err, ErrVRAMBlocked) || errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound)) {
+			return nil, nil, nodeSelectionPlan{}, err
+		}
+		skipped[nodeID] = true
+		lastErr = err
+	}
+}
+
+// 缺卡时部署、重配与重置对 Go 调用方都返回领域错误，自动选卡可换下一节点。
+func (s *Service) guardTrainingReservation(ctx context.Context, id string) (context.Context, func(), error) {
+	guarded, release, err := s.store.GuardTrainingReservation(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, ErrNotFound
+	}
+	return guarded, release, err
+}
